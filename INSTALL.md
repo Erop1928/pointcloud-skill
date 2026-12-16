@@ -45,8 +45,8 @@ Ask the person which scanner and app they use, then look; do not ask them to
 export unless the raw data cannot be found.
 
 - **Creality Scan** (Raptor, Otter, Pika, Ferret): `python <skill>/scripts/crealityscan.py list`.
-  Windows: `%LOCALAPPDATA%\Creality\CrealityScan\Projects`. macOS: the location has
-  not been checked; the script tries `~/Library/Application Support/...`, then
+  Windows: `%LOCALAPPDATA%\Creality\CrealityScan\Projects`. macOS:
+  `~/Library/CrealityScan/Projects` (Creality Scan 4.3.5). Elsewhere the script
   searches `~/Library` and `~` for a folder holding `project.obp`. If it finds none,
   search yourself (`find ~ -name project.obp 2>/dev/null`) and pass the folder as
   `CREALITYSCAN_PROJECTS=/path/to/Projects`. Each session's cloud is

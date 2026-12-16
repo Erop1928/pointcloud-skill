@@ -7,7 +7,7 @@
                                                          4-view picture per session and index.txt
 
 ROOT: $CREALITYSCAN_PROJECTS, else %LOCALAPPDATA%/Creality/CrealityScan/Projects (Windows),
-~/Library/Application Support/... (macOS, unverified), else the first folder found holding
+~/Library/CrealityScan/Projects (macOS), else the first folder found holding
 <project>/project.obp under ~. PROJECT is a folder
 name under ROOT or a path.
 
@@ -39,13 +39,12 @@ def _find_root():
     home = os.path.expanduser("~")
     cands = [env] if env else []
     cands += [os.path.join(os.environ.get("LOCALAPPDATA", ""), "Creality", "CrealityScan", "Projects"),
-              os.path.join(home, "Library", "Application Support", "Creality", "CrealityScan", "Projects"),
-              os.path.join(home, "Library", "Application Support", "CrealityScan", "Projects"),
+              os.path.join(home, "Library", "CrealityScan", "Projects"),
               os.path.join(home, "Documents", "CrealityScan", "Projects")]
     for c in cands:
         if c and os.path.isdir(c):
             return c
-    # unknown install (macOS builds differ): the parent of the folders holding project.obp
+    # unknown install: the parent of the folders holding project.obp
     for base in (os.path.join(home, "Library"), home):
         for dp, dns, fns in os.walk(base):
             if dp.count(os.sep) - base.count(os.sep) > 6:

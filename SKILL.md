@@ -34,8 +34,9 @@ python <skill>/scripts/crealityscan.py list               # projects, sessions, 
 python <skill>/scripts/crealityscan.py export "My scan" OUT # OUT/<project>_s<i>.ply + a 4-view sheet each
 ```
 
-- Root: `%LOCALAPPDATA%\Creality\CrealityScan\Projects\<project>` on Windows; elsewhere the
-  script searches (or set `CREALITYSCAN_PROJECTS`). `project.obp` lists
+- Root: `%LOCALAPPDATA%\Creality\CrealityScan\Projects\<project>` on Windows,
+  `~/Library/CrealityScan/Projects/<project>` on macOS; elsewhere the script searches
+  (or set `CREALITYSCAN_PROJECTS`). `project.obp` lists
   the sessions in scan order. Each session's `result/model.ply` is its point cloud:
   x y z intensity nx ny nz, ~0.07 mm spacing, not fused; `pcl` and `pcv` read it as
   is. `result/Fused.ply` is the app's mesh (`--fused` to copy it too).
