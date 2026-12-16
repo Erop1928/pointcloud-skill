@@ -1,0 +1,7 @@
+target/
+__pycache__/
+*.pyc
+*.ply
+*.asc
+*.stl
+*.png

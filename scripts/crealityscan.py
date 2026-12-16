@@ -1,0 +1,172 @@
+"""Creality Scan project folders -> per-session point clouds.
+
+    python crealityscan.py list  [ROOT]                 every project, its sessions and result files
+    python crealityscan.py export PROJECT OUTDIR [--fused] [--no-sheet]
+                                                         copy each session's result clouds to OUTDIR
+                                                         as <project>_s<i>.ply (+ _fused.ply), with a
+                                                         4-view picture per session and index.txt
+
+ROOT: $CREALITYSCAN_PROJECTS, else %LOCALAPPDATA%/Creality/CrealityScan/Projects (Windows),
+~/Library/Application Support/... (macOS, unverified), else the first folder found holding
+<project>/project.obp under ~. PROJECT is a folder
+name under ROOT or a path.
+
+Layout (Creality Scan 4.x, Pika / Otter / Raptor, Orbbec engine):
+    <project>/project.obp            YAML: name, data_dir, sessions: [ids in scan order]
+    <project>/scanParamConfig.dat    JSON: scanner model, serial, voxel sizes
+    <project>/thumbnail.png
+    <project>/<session>/result/model.ply   the session's point cloud: x y z intensity nx ny nz,
+                                           float32, ~0.07 mm spacing, in that session's own frame
+    <project>/<session>/result/Fused.ply   the mesh, if the session was meshed in the app
+    <project>/<data_dir>/result/Mesh.ply   a mesh of merged sessions, if any
+    <project>/<session>/resources.obscan   SQLite: raw frames (bfp_*), poses (tf), markers (bfm),
+                                           intrinsics. Its blobs are encrypted (aes256.dll ships
+                                           with the app): do not try to decode them.
+    <project>/<session>/temp/*.obmc        cache, same
+Sessions of one project are NOT in one frame unless the app merged them: register
+them (`pcl align --global 1`). The app may still be writing a session (an -wal file
+next to resources.obscan): copy, never open the project's files for writing.
+"""
+import os
+import shutil
+import struct
+import sys
+import time
+
+def _find_root():
+    """CREALITYSCAN_PROJECTS, else the app's usual places, else a search for project.obp."""
+    env = os.environ.get("CREALITYSCAN_PROJECTS")
+    home = os.path.expanduser("~")
+    cands = [env] if env else []
+    cands += [os.path.join(os.environ.get("LOCALAPPDATA", ""), "Creality", "CrealityScan", "Projects"),
+              os.path.join(home, "Library", "Application Support", "Creality", "CrealityScan", "Projects"),
+              os.path.join(home, "Library", "Application Support", "CrealityScan", "Projects"),
+              os.path.join(home, "Documents", "CrealityScan", "Projects")]
+    for c in cands:
+        if c and os.path.isdir(c):
+            return c
+    # unknown install (macOS builds differ): the parent of the folders holding project.obp
+    for base in (os.path.join(home, "Library"), home):
+        for dp, dns, fns in os.walk(base):
+            if dp.count(os.sep) - base.count(os.sep) > 6:
+                dns[:] = []
+                continue
+            dns[:] = [d for d in dns if not d.startswith(".") and d not in ("node_modules", "Caches", "Photos Library.photoslibrary")]
+            if "project.obp" in fns:
+                return os.path.dirname(dp)
+    return cands[0] if cands else "."
+
+
+ROOT = _find_root()
+
+
+def sessions(proj):
+    ids, data_dir, on = [], None, False
+    for line in open(os.path.join(proj, "project.obp"), encoding="utf-8", errors="replace"):
+        s = line.strip()
+        if s.startswith("data_dir:"):
+            data_dir = s.split(":", 1)[1].strip()
+        on = s == "sessions:" or (on and s.startswith("-"))
+        if on and s.startswith("-"):
+            ids.append(s[1:].strip())
+    return ids, data_dir
+
+
+def ply_head(path):
+    with open(path, "rb") as f:
+        h = f.read(4096)
+    h = h[:h.find(b"end_header")].decode("ascii", "replace").split("\n")
+    nv = nf = 0
+    props = []
+    for l in h:
+        t = l.split()
+        if t[:2] == ["element", "vertex"]:
+            nv = int(t[2])
+        if t[:2] == ["element", "face"]:
+            nf = int(t[2])
+        if t[:1] == ["property"] and t[1] != "list" and not nf:
+            props.append(t[-1])
+    return nv, nf, props
+
+
+def results(proj):
+    ids, data_dir = sessions(proj)
+    out = []
+    for i, sid in enumerate(ids + ([data_dir] if data_dir else [])):
+        rd = os.path.join(proj, sid, "result")
+        if not os.path.isdir(rd):
+            continue
+        for fn in sorted(os.listdir(rd)):
+            if fn.lower().endswith(".ply"):
+                p = os.path.join(rd, fn)
+                out.append((i if sid != data_dir else "merged", sid, fn, p))
+    return ids, out
+
+
+def cmd_list(root):
+    for name in sorted(os.listdir(root), key=lambda n: -os.path.getmtime(os.path.join(root, n))):
+        proj = os.path.join(root, name)
+        if not os.path.isfile(os.path.join(proj, "project.obp")):
+            continue
+        ids, res = results(proj)
+        print(f"{name}  ({len(ids)} sessions, {time.strftime('%Y-%m-%d %H:%M', time.localtime(os.path.getmtime(proj)))})")
+        for i, sid, fn, p in res:
+            nv, nf, props = ply_head(p)
+            kind = "mesh" if nf else "cloud"
+            print(f"   s{i}  {fn:10s} {kind:5s} {nv:>9d} pts {nf:>9d} faces  {os.path.getsize(p) / 1e6:7.1f} MB  "
+                  f"{time.strftime('%m-%d %H:%M', time.localtime(os.path.getmtime(p)))}  [{' '.join(props)}]")
+
+
+def cmd_export(proj, outdir, fused=False, sheet=True):
+    if not os.path.isfile(os.path.join(proj, "project.obp")):
+        proj = os.path.join(ROOT, proj)
+    tag = os.path.basename(os.path.normpath(proj)).replace(" ", "_").replace("+", "_")
+    os.makedirs(outdir, exist_ok=True)
+    ids, res = results(proj)
+    lines = [f"Creality Scan project {proj}", f"sessions in scan order: {ids}"]
+    for i, sid, fn, p in res:
+        is_mesh = ply_head(p)[1] > 0
+        if is_mesh and not fused:
+            lines.append(f"s{i} {fn}: mesh, not copied (--fused)")
+            continue
+        dst = os.path.join(outdir, f"{tag}_s{i}{'_' + fn[:-4].lower() if fn != 'model.ply' else ''}.ply")
+        shutil.copyfile(p, dst)
+        lines.append(f"s{i} {fn} -> {dst}  (session {sid})")
+        if sheet and not is_mesh:
+            _sheet(dst)
+    if os.path.isfile(os.path.join(proj, "thumbnail.png")):
+        shutil.copyfile(os.path.join(proj, "thumbnail.png"), os.path.join(outdir, f"{tag}_thumbnail.png"))
+    open(os.path.join(outdir, f"{tag}_index.txt"), "w", encoding="utf-8").write("\n".join(lines) + "\n")
+    print("\n".join(lines))
+
+
+def _sheet(ply):
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import pcv
+    from PIL import Image
+    P, N, _ = pcv.read_ply(ply)
+    step = max(1, len(P) // 600000)
+    ims = []
+    for k, v in enumerate(((235, 28), (55, 28), (0, 90), (0, -90))):
+        f = ply[:-4] + f"_v{k}.png"
+        pcv.render(f, P[::step], N[::step], view=v, px=600)
+        ims.append(Image.open(f))
+    sh = Image.new("RGB", (sum(i.width for i in ims), max(i.height for i in ims)), "white")
+    x = 0
+    for i in ims:
+        sh.paste(i, (x, 0))
+        x += i.width
+    sh.save(ply[:-4] + "_sheet.png")
+    for k in range(4):
+        os.remove(ply[:-4] + f"_v{k}.png")
+
+
+if __name__ == "__main__":
+    a = sys.argv[1:]
+    if not a or a[0] not in ("list", "export"):
+        print(__doc__)
+        sys.exit(1)
+    if a[0] == "list":
+        cmd_list(a[1] if len(a) > 1 else ROOT)
+    else:
+        cmd_export(a[1], a[2], fused="--fused" in a, sheet="--no-sheet" not in a)
