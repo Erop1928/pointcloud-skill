@@ -2,9 +2,11 @@
 
     python crealityscan.py list  [ROOT]                 every project, its sessions and result files
     python crealityscan.py export PROJECT OUTDIR [--fused] [--no-sheet]
-                                                         copy each session's result clouds to OUTDIR
-                                                         as <project>_s<i>.ply (+ _fused.ply), with a
-                                                         4-view picture per session and index.txt
+                                                         copy each session's cloud to OUTDIR as
+                                                         <project>_s<i>.ply: Fused.ply if the app has
+                                                         fused the session, else the raw model.ply;
+                                                         a 4-view picture per session and index.txt;
+                                                         --fused also copies the app's merged Mesh.ply
 
 ROOT: $CREALITYSCAN_PROJECTS, else %LOCALAPPDATA%/Creality/CrealityScan/Projects (Windows),
 ~/Library/CrealityScan/Projects (macOS), else the first folder found holding
@@ -15,9 +17,14 @@ Layout (Creality Scan 4.x, Pika / Otter / Raptor, Orbbec engine):
     <project>/project.obp            YAML: name, data_dir, sessions: [ids in scan order]
     <project>/scanParamConfig.dat    JSON: scanner model, serial, voxel sizes
     <project>/thumbnail.png
-    <project>/<session>/result/model.ply   the session's point cloud: x y z intensity nx ny nz,
-                                           float32, ~0.07 mm spacing, in that session's own frame
-    <project>/<session>/result/Fused.ply   the mesh, if the session was meshed in the app
+    <project>/<session>/result/model.ply   the session's raw point cloud: x y z intensity nx ny nz,
+                                           float32, ~0.07-0.14 mm spacing, in that session's own
+                                           frame; holds whatever the scanner saw around the part
+                                           and was not deleted in the app
+    <project>/<session>/result/Fused.ply   written by the app's Fusion, rebuilt from all of the
+                                           session's frames: a mesh in the same frame, 0.03-0.06 mm
+                                           vertex spacing. Pieces deleted from the fused mesh are gone
+                                           from it only; pieces missing from model.ply may come back
     <project>/<data_dir>/result/Mesh.ply   a mesh of merged sessions, if any
     <project>/<session>/resources.obscan   SQLite: raw frames (bfp_*), poses (tf), markers (bfm),
                                            intrinsics. Its blobs are encrypted (aes256.dll ships
@@ -121,18 +128,25 @@ def cmd_export(proj, outdir, fused=False, sheet=True):
         proj = os.path.join(ROOT, proj)
     tag = os.path.basename(os.path.normpath(proj)).replace(" ", "_").replace("+", "_")
     os.makedirs(outdir, exist_ok=True)
-    ids, res = results(proj)
+    ids, data_dir = sessions(proj)
     lines = [f"Creality Scan project {proj}", f"sessions in scan order: {ids}"]
-    for i, sid, fn, p in res:
-        is_mesh = ply_head(p)[1] > 0
-        if is_mesh and not fused:
-            lines.append(f"s{i} {fn}: mesh, not copied (--fused)")
+    for i, sid in enumerate(ids):
+        rd = os.path.join(proj, sid, "result")
+        # the app's Fusion output when the session has been fused, else the raw scan cloud
+        fn = next((f for f in ("Fused.ply", "model.ply") if os.path.isfile(os.path.join(rd, f))), None)
+        if fn is None:
+            lines.append(f"s{i}: no Fused.ply or model.ply  (session {sid})")
             continue
-        dst = os.path.join(outdir, f"{tag}_s{i}{'_' + fn[:-4].lower() if fn != 'model.ply' else ''}.ply")
-        shutil.copyfile(p, dst)
+        dst = os.path.join(outdir, f"{tag}_s{i}.ply")
+        shutil.copyfile(os.path.join(rd, fn), dst)
         lines.append(f"s{i} {fn} -> {dst}  (session {sid})")
-        if sheet and not is_mesh:
+        if sheet:
             _sheet(dst)
+    mesh = os.path.join(proj, data_dir, "result", "Mesh.ply") if data_dir else ""
+    if fused and os.path.isfile(mesh):
+        dst = os.path.join(outdir, f"{tag}_smerged_mesh.ply")
+        shutil.copyfile(mesh, dst)
+        lines.append(f"merged Mesh.ply -> {dst}")
     if os.path.isfile(os.path.join(proj, "thumbnail.png")):
         shutil.copyfile(os.path.join(proj, "thumbnail.png"), os.path.join(outdir, f"{tag}_thumbnail.png"))
     open(os.path.join(outdir, f"{tag}_index.txt"), "w", encoding="utf-8").write("\n".join(lines) + "\n")

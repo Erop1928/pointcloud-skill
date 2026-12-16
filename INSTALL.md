@@ -50,6 +50,7 @@ export unless the raw data cannot be found.
   searches `~/Library` and `~` for a folder holding `project.obp`. If it finds none,
   search yourself (`find ~ -name project.obp 2>/dev/null`) and pass the folder as
   `CREALITYSCAN_PROJECTS=/path/to/Projects`. Each session's cloud is
+  `<project>/<session>/result/Fused.ply` once the app has fused it, else the raw
   `<project>/<session>/result/model.ply` (x y z intensity nx ny nz).
   The SQLite files (`resources.obscan`) are encrypted: do not decode them.
 - **Other scanners** (Revopoint Revo Scan, Shining3D EXStar/EXScan, Artec Studio):

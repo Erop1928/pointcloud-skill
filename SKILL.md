@@ -37,9 +37,19 @@ python <skill>/scripts/crealityscan.py export "My scan" OUT # OUT/<project>_s<i>
 - Root: `%LOCALAPPDATA%\Creality\CrealityScan\Projects\<project>` on Windows,
   `~/Library/CrealityScan/Projects/<project>` on macOS; elsewhere the script searches
   (or set `CREALITYSCAN_PROJECTS`). `project.obp` lists
-  the sessions in scan order. Each session's `result/model.ply` is its point cloud:
-  x y z intensity nx ny nz, ~0.07 mm spacing, not fused; `pcl` and `pcv` read it as
-  is. `result/Fused.ply` is the app's mesh (`--fused` to copy it too).
+  the sessions in scan order. `export` takes each session's `result/Fused.ply` when the
+  app has fused it (Fusion), else the raw `result/model.ply` (x y z intensity nx ny nz,
+  ~0.07–0.14 mm spacing); `pcl` and `pcv` read either as is. Fusion rebuilds the session
+  from all of its frames: 7.9 M points against 0.36 M in model.ply for one session of a
+  90 mm part. The turntable, table and clutter around the part are gone only where they
+  were deleted in the app, and a deletion made on the fused mesh reaches Fused.ply alone;
+  left in, they can be larger than the part and outweigh it in registration. Pieces
+  missing from model.ply can come back in Fused.ply: in one project up to 3.6 % of a
+  session's vertices, fragments up to 30 mm across and 20 mm off the raw surface. The
+  export sheet shows them.
+  On that 90 mm cylinder Fused.ply was as flat and as sharp as model.ply (end face rms
+  0.029 vs 0.031 mm, rim at full radius 0.1 mm below the face in both) with fewer
+  outliers. `--fused` also copies the app's merged `Mesh.ply`.
 - Sessions of one project are in separate frames: `pcl align OUT s1.ply s2.ply ...
   --global 1`. Three sessions of a sprayed medium-format holder registered at p50
   0.04–0.08 mm, overlap 46–91 %. Check the merged sheet coloured by session: a
@@ -135,8 +145,9 @@ one question, the deviation loop.
 - **Dark and glossy plastic** scans noisy (plane rms 0.07 mm vs 0.025 on matte);
   the pass that saw a face most squarely is the clean one — `aligned{i}.ply` shows
   which. Average, do not pick, unless one pass is visibly worse there.
-- **Fused scanner meshes round edges and drop sub-mm detail**; the voxel-averaged
-  cloud at 0.1 mm keeps both. Do not smooth the cloud before measuring; noise
+- **A fused mesh may round edges and drop sub-mm detail**: check one sharp edge
+  against the raw cloud before trusting it (Creality's per-session Fused.ply passed
+  that check, see above). Do not smooth the cloud before measuring; noise
   averages out in a fit, an edge smoothed away does not come back.
 - **The scanner's own mesh export may be skin + cap** — see the `scan-to-cad` skill.
 
