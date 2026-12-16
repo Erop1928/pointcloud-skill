@@ -4,9 +4,14 @@
     python crealityscan.py export PROJECT OUTDIR [--fused] [--no-sheet]
                                                          copy each session's cloud to OUTDIR as
                                                          <project>_s<i>.ply: Fused.ply if the app has
-                                                         fused the session, else the raw model.ply;
-                                                         a 4-view picture per session and index.txt;
-                                                         --fused also copies the app's merged Mesh.ply
+                                                         fused the session; else, on macOS with
+                                                         Creality Scan installed, the session fused
+                                                         here by the app's library (crealityfuse.py,
+                                                         ~35-90 s per session); else, or if that
+                                                         fails, the raw model.ply and a line asking
+                                                         for Fusion in the app. A 4-view picture per
+                                                         session and index.txt; --fused also copies
+                                                         the app's merged Mesh.ply
 
 ROOT: $CREALITYSCAN_PROJECTS, else %LOCALAPPDATA%/Creality/CrealityScan/Projects (Windows),
 ~/Library/CrealityScan/Projects (macOS), else the first folder found holding
@@ -24,7 +29,9 @@ Layout (Creality Scan 4.x, Pika / Otter / Raptor, Orbbec engine):
     <project>/<session>/result/Fused.ply   written by the app's Fusion, rebuilt from all of the
                                            session's frames: a mesh in the same frame, 0.03-0.06 mm
                                            vertex spacing. Pieces deleted from the fused mesh are gone
-                                           from it only; pieces missing from model.ply may come back
+                                           from it only; pieces missing from model.ply may come back.
+                                           crealityfuse.py runs the same Fusion on a clone of the
+                                           project for sessions the app has not fused
     <project>/<data_dir>/result/Mesh.ply   a mesh of merged sessions, if any
     <project>/<session>/resources.obscan   SQLite: raw frames (bfp_*), poses (tf), markers (bfm),
                                            intrinsics. Its blobs are encrypted (aes256.dll ships
@@ -130,16 +137,39 @@ def cmd_export(proj, outdir, fused=False, sheet=True):
     os.makedirs(outdir, exist_ok=True)
     ids, data_dir = sessions(proj)
     lines = [f"Creality Scan project {proj}", f"sessions in scan order: {ids}"]
+    dsts = {i: os.path.join(outdir, f"{tag}_s{i}.ply") for i in range(len(ids))}
+    # sessions the app has not fused are fused here, all in one call, when the app's library can run
+    unfused = [i for i, sid in enumerate(ids) if not os.path.isfile(os.path.join(proj, sid, "result", "Fused.ply"))]
+    done = {}
+    if unfused:
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        import crealityfuse
+        if crealityfuse.available() is None:
+            print(f"fusing {', '.join(f's{i}' for i in unfused)} with Creality Scan's library, ~35-90 s each ...", flush=True)
+        done = crealityfuse.fuse(proj, {ids[i]: dsts[i] for i in unfused})
     for i, sid in enumerate(ids):
-        rd = os.path.join(proj, sid, "result")
-        # the app's Fusion output when the session has been fused, else the raw scan cloud
-        fn = next((f for f in ("Fused.ply", "model.ply") if os.path.isfile(os.path.join(rd, f))), None)
-        if fn is None:
-            lines.append(f"s{i}: no Fused.ply or model.ply  (session {sid})")
-            continue
-        dst = os.path.join(outdir, f"{tag}_s{i}.ply")
-        shutil.copyfile(os.path.join(rd, fn), dst)
-        lines.append(f"s{i} {fn} -> {dst}  (session {sid})")
+        rd, dst, r = os.path.join(proj, sid, "result"), dsts[i], done.get(sid)
+        if r is None:  # the app's Fusion output
+            shutil.copyfile(os.path.join(rd, "Fused.ply"), dst)
+            lines.append(f"s{i} Fused.ply -> {dst}  (session {sid})")
+        elif "path" in r:
+            voxel = (f": voxel {r['voxel']:.4f} mm requested, then changed by the library itself"
+                     if r.get("library_changed_voxel") else f" at voxel {r['voxel']:.4f} mm")
+            lines.append(f"s{i} fused here by Creality Scan's library{voxel} (super detail on, library default "
+                         f"{r['default_voxel']:.4f} mm, {r['seconds']:.0f} s) -> {dst}  (session {sid})")
+        else:
+            # the raw scan cloud, and a request for the app's Fusion
+            raw = os.path.isfile(os.path.join(rd, "model.ply"))
+            if raw:
+                shutil.copyfile(os.path.join(rd, "model.ply"), dst)
+                lines.append(f"s{i} model.ply -> {dst}  (session {sid})")
+            else:
+                lines.append(f"s{i}: no Fused.ply or model.ply  (session {sid})")
+            lines.append(f"s{i}: NOT FUSED ({r['error']}). Press Fusion on scan {i + 1} of {len(ids)} of {tag} "
+                         f"in Creality Scan and export again: model.ply is coarser, ~0.07-0.14 mm point spacing "
+                         f"against 0.03-0.06 mm in Fused.ply")
+            if not raw:
+                continue
         if sheet:
             _sheet(dst)
     mesh = os.path.join(proj, data_dir, "result", "Mesh.ply") if data_dir else ""

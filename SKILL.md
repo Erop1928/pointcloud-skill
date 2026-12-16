@@ -8,12 +8,15 @@ version: 1
 
 Professional reverse engineers skip the scanner's mesh fusion — it eats edges and
 small features — and model straight on the point cloud. This skill does the
-same: register the raw passes yourself, keep every point, measure on the cloud.
+same: register the passes yourself, keep every point, measure on the cloud. The one
+fusion worth taking is Creality Scan's per-session Fused.ply: it is rebuilt from all of
+the session's frames and keeps the edges (see the Creality Scan section).
 
 ```
 <skill>/pcl/target/release/pcl[.exe]  Rust, rayon; all heavy lifting
 <skill>/scripts/pcv.py                 Python: read PLY, render, sections, frames, annotate
 <skill>/scripts/crealityscan.py        Python: session clouds out of Creality Scan project folders
+<skill>/scripts/crealityfuse.py        Python: Creality Scan's own Fusion on a clone of a project (macOS)
 ```
 
 Build once (Rust ≥ 1.85; setup on a new machine: INSTALL.md): `cargo build --release` in `<skill>/pcl`. Run `pcl` with no
@@ -38,8 +41,15 @@ python <skill>/scripts/crealityscan.py export "My scan" OUT # OUT/<project>_s<i>
   `~/Library/CrealityScan/Projects/<project>` on macOS; elsewhere the script searches
   (or set `CREALITYSCAN_PROJECTS`). `project.obp` lists
   the sessions in scan order. `export` takes each session's `result/Fused.ply` when the
-  app has fused it (Fusion), else the raw `result/model.ply` (x y z intensity nx ny nz,
-  ~0.07–0.14 mm spacing); `pcl` and `pcv` read either as is. Fusion rebuilds the session
+  app has fused it (Fusion). A session the app has not fused, export fuses itself on
+  macOS with Creality Scan installed: `crealityfuse.py` runs the app's scan library on an
+  APFS clone of the project (the owner's folder is only read), super detail on, the
+  library's default voxel capped at 0.06 mm, 35–90 s per session on an M4 laptop, so
+  give export minutes when several sessions need it; index.txt says it was fused here
+  and at what voxel. Elsewhere, or when that fails,
+  export copies the raw `result/model.ply` (x y z intensity nx ny nz, ~0.07–0.14 mm
+  spacing) and prints a line asking for Fusion on that session in the app: relay it to
+  the owner. `pcl` and `pcv` read either file as is. Fusion rebuilds the session
   from all of its frames: 7.9 M points against 0.36 M in model.ply for one session of a
   90 mm part. The turntable, table and clutter around the part are gone only where they
   were deleted in the app, and a deletion made on the fused mesh reaches Fused.ply alone;
@@ -55,8 +65,8 @@ python <skill>/scripts/crealityscan.py export "My scan" OUT # OUT/<project>_s<i>
   0.04–0.08 mm, overlap 46–91 %. Check the merged sheet coloured by session: a
   door or slide that moved between sessions shows as two copies.
 - `resources.obscan` (SQLite) holds the raw frames, poses and markers, but its
-  blobs are encrypted (the app ships aes256.dll). Leave them alone: model.ply is
-  the same data, already reconstructed.
+  blobs are encrypted (the app ships aes256.dll). Leave them alone: Fused.ply is that
+  data reconstructed by the app's own library, and export fuses a session the app has not.
 - The app may still be writing (`-wal` files): copy, never write into its folders.
 - Look at older projects too: the camera body or the part's mating piece is often
   already scanned there (a camera body next to its film holder).

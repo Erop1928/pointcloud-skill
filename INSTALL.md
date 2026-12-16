@@ -52,6 +52,9 @@ export unless the raw data cannot be found.
   `CREALITYSCAN_PROJECTS=/path/to/Projects`. Each session's cloud is
   `<project>/<session>/result/Fused.ply` once the app has fused it, else the raw
   `<project>/<session>/result/model.ply` (x y z intensity nx ny nz).
+  `export` fuses a session the app has not fused itself, through the app's scan
+  library: that needs Creality Scan installed in `/Applications`, macOS only.
+  Elsewhere it exports model.ply and prints a request to press Fusion in the app.
   The SQLite files (`resources.obscan`) are encrypted: do not decode them.
 - **Other scanners** (Revopoint Revo Scan, Shining3D EXStar/EXScan, Artec Studio):
   find their project folder the same way (newest large `.ply`/`.asc`/`.xyz` files
