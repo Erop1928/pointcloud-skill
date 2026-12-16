@@ -98,23 +98,118 @@ fn mean_spacing(c: &Cloud) -> f32 {
     ds.get(ds.len() / 2).copied().unwrap_or(f32::NAN)
 }
 
-/// multiscale ICP: coarse stages pull in, fine stages settle.
-fn icp_multiscale(src: &Cloud, tgt: &Cloud, init: Mat4, fine: f32, coarse: f32, verbose: bool) -> IcpResult {
-    let mut t = init;
-    let mut v = coarse.max(fine);
-    loop {
-        let last = v <= fine * 1.01;
-        let (s, g) = if last { (src.clone(), tgt.clone()) } else { (prep(src, v), prep(tgt, v)) };
-        let r = icp(&s, &g, t, v * 3.0, 40, 0.7);
-        if verbose {
-            eprintln!("    icp voxel {v:.3}: fitness {:.3} rmse {:.4} mm ({} it)", r.fitness, r.rmse, r.iters);
+/// The stages of multiscale ICP: both clouds prepped at coarse, coarse/2, ... above `fine`,
+/// then the clouds as given (already prepared at `fine`). Built once, it serves any number
+/// of starting poses.
+struct Pyramid<'a> {
+    src: &'a Cloud,
+    tgt: &'a Cloud,
+    /// (voxel, src, tgt); None: the clouds as given
+    stages: Vec<(f32, Option<(Cloud, Cloud)>)>,
+}
+
+impl<'a> Pyramid<'a> {
+    fn new(src: &'a Cloud, tgt: &'a Cloud, fine: f32, coarse: f32) -> Pyramid<'a> {
+        let mut stages = vec![];
+        let mut v = coarse.max(fine);
+        loop {
+            let last = v <= fine * 1.01;
+            stages.push((v, if last { None } else { Some((prep(src, v), prep(tgt, v))) }));
+            if last {
+                return Pyramid { src, tgt, stages };
+            }
+            v = (v / 2.0).max(fine);
         }
-        t = r.t;
-        if last {
-            return r;
-        }
-        v = (v / 2.0).max(fine);
     }
+
+    /// multiscale ICP: coarse stages pull in, fine stages settle.
+    fn icp(&self, init: Mat4, verbose: bool) -> IcpResult {
+        let mut t = init;
+        let mut out = None;
+        for (v, c) in &self.stages {
+            let (s, g) = match c {
+                Some((s, g)) => (s, g),
+                None => (self.src, self.tgt),
+            };
+            let r = icp(s, g, t, v * 3.0, 40, 0.7);
+            if verbose {
+                eprintln!("    icp voxel {v:.3}: fitness {:.3} rmse {:.4} mm ({} it)", r.fitness, r.rmse, r.iters);
+            }
+            t = r.t;
+            out = Some(r);
+        }
+        out.expect("a pyramid has at least one stage")
+    }
+
+    /// Multiscale ICP from several starting poses, stage by stage, each start on a new track
+    /// appended to `tracks` (which holds the tracks of earlier calls). After each stage but the
+    /// last, a track that has come within `same` mm (RMS by `gap`) of the pose an earlier track
+    /// had after the same stage, where that track went on to the next stage, joins it and
+    /// stops: both lead to one minimum, followed once. A track stops too when its fitness is
+    /// under `floor` × the best of this call's tracks, or its rmse is over `worse` × the lowest
+    /// among those above the floor. Returns each start's track.
+    fn icp_many(&self, starts: &[Mat4], label: &[String], floor: f64, worse: f64, gap: &PoseGap, same: f64, tracks: &mut Vec<Track>) -> Vec<usize> {
+        let first = tracks.len();
+        for (t, l) in starts.iter().zip(label) {
+            tracks.push(Track { label: l.clone(), poses: vec![], last: IcpResult { t: *t, fitness: 0.0, rmse: 0.0, iters: 0 }, voxel: 0.0, into: None, inliers: 0, corr: 0 });
+        }
+        let mut live: Vec<usize> = (first..tracks.len()).collect();
+        for (k, (v, c)) in self.stages.iter().enumerate() {
+            let (s, g) = match c {
+                Some((s, g)) => (s, g),
+                None => (self.src, self.tgt),
+            };
+            for &i in &live {
+                let r = icp(s, g, tracks[i].last.t, v * 3.0, 40, 0.7);
+                tracks[i].poses.push(r.t);
+                tracks[i].last = r;
+                tracks[i].voxel = *v;
+            }
+            if k + 1 == self.stages.len() {
+                break;
+            }
+            let fmax = live.iter().map(|&i| tracks[i].last.fitness).fold(0.0, f64::max);
+            let fit: Vec<usize> = live.iter().copied().filter(|&i| tracks[i].last.fitness >= floor * fmax).collect();
+            let rbest = fit.iter().map(|&i| tracks[i].last.rmse).fold(f64::MAX, f64::min);
+            let mut next: Vec<usize> = vec![];
+            for &i in &live {
+                let p = tracks[i].poses[k];
+                let went_on = |j: usize| if j >= first { next.contains(&j) } else { tracks[j].poses.len() > k + 1 };
+                if let Some(j) = (0..i).find(|&j| went_on(j) && gap.rms(&tracks[j].poses[k], &p) <= same) {
+                    tracks[i].into = Some(j);
+                } else if fit.contains(&i) && tracks[i].last.rmse <= worse * rbest {
+                    next.push(i);
+                }
+            }
+            live = next;
+        }
+        (first..tracks.len()).collect()
+    }
+}
+
+/// One starting pose's way through the ICP stages: the pose after each stage it ran, the
+/// result of the last one, the track it joined, if it stopped by reaching another's pose, and
+/// its RANSAC inliers out of the level's correspondences.
+struct Track {
+    label: String,
+    poses: Vec<Mat4>,
+    last: IcpResult,
+    voxel: f32,
+    into: Option<usize>,
+    inliers: usize,
+    corr: usize,
+}
+
+/// the track a track ends in, following joins
+fn root(tracks: &[Track], mut i: usize) -> usize {
+    while let Some(j) = tracks[i].into {
+        i = j;
+    }
+    i
+}
+
+fn icp_multiscale(src: &Cloud, tgt: &Cloud, init: Mat4, fine: f32, coarse: f32, verbose: bool) -> IcpResult {
+    Pyramid::new(src, tgt, fine, coarse).icp(init, verbose)
 }
 
 fn signed_p2p(s: &Cloud, t: &Cloud, maxd: f32, min_dot: f32) -> Vec<f32> {
@@ -189,14 +284,20 @@ fn main() -> Result<()> {
             let src = load(&a.pos[1])?;
             let tgt = load(&a.pos[2])?;
             let fine = a.f("fine", 0.25);
-            let mut init = match a.s("T") {
-                Some(p) => read_mat(p)?,
-                None => identity(),
+            let (ps, pt) = (prep(&src, fine), prep(&tgt, fine));
+            let r = if a.u("global", 0) > 0 {
+                let (r, warnings) = global_init(&src, &tgt, &ps, &pt, fine, a.f("coarse", 2.0), a.f("voxel", 1.0));
+                for w in &warnings {
+                    eprintln!("  WARNING {}: {w}", a.pos[1]);
+                }
+                r
+            } else {
+                let init = match a.s("T") {
+                    Some(p) => read_mat(p)?,
+                    None => identity(),
+                };
+                icp_multiscale(&ps, &pt, init, fine, a.f("coarse", 2.0), true)
             };
-            if a.u("global", 0) > 0 {
-                init = global_init(&src, &tgt, a.f("voxel", 1.0))?;
-            }
-            let r = icp_multiscale(&prep(&src, fine), &prep(&tgt, fine), init, fine, a.f("coarse", 2.0), true);
             println!("fitness {:.4} rmse {:.4}\n{}", r.fitness, r.rmse, mat_str(&r.t));
             std::fs::write(a.s("out").unwrap_or("T.txt"), mat_str(&r.t))?;
         }
@@ -231,15 +332,155 @@ fn main() -> Result<()> {
     Ok(())
 }
 
-fn global_init(src: &Cloud, tgt: &Cloud, v: f32) -> Result<Mat4> {
-    let t = Instant::now();
-    let s = prep(src, v);
-    let g = prep(tgt, v);
-    let fs = fpfh::fpfh(&s, v * 5.0);
-    let ft = fpfh::fpfh(&g, v * 5.0);
-    let (m, inl, nc) = fpfh::global(&s, &g, &fs, &ft, v * 1.5, 200_000);
-    eprintln!("    global: {} / {} pts, {inl} inliers of {nc} correspondences, {:.1}s", s.len(), g.len(), t.elapsed().as_secs_f32());
-    Ok(m)
+/// Global registration (`--global 1`): points per cloud on the first level
+const GLOBAL_N0: f32 = 3000.0;
+/// RANSAC poses refined per level
+const GLOBAL_K: usize = 5;
+/// RANSAC iterations per level
+const GLOBAL_ITERS: usize = 200_000;
+/// RANSAC poses closer than this many level voxels (RMS over the cloud, `PoseGap`) count as one
+const RANSAC_SEP: f64 = 10.0;
+/// refined poses closer than this many mm (RMS) are one pose
+const SAME_POSE: f64 = 1.0;
+/// a pose whose fitness is under this × the best one's cannot win and stops after a coarse ICP stage
+const FIT_FLOOR: f64 = 0.3;
+/// after a coarse ICP stage, a pose whose rmse is over this × the best one's stops
+const WORSE: f64 = 2.5;
+/// a distinct runner-up whose rmse is under this × the winner's makes the level ambiguous
+const CLOSE: f64 = 1.2;
+/// a winner whose fitness is under this gets the no-match warning
+const MIN_OVERLAP: f64 = 0.22;
+
+/// Global registration, coarse to fine. A level preps both raw clouds at the voxel that leaves
+/// about `n` points in the larger one (starting from GLOBAL_N0, estimated from one probe at
+/// 4 × `vmin`), matches FPFH features (radius 5 voxels), keeps the GLOBAL_K best distinct RANSAC
+/// poses (inlier distance 1.5 voxels) and refines each with multiscale ICP on `pre_s`/`pre_t`,
+/// the clouds prepared at `fine`; a pose that reaches one already refined, at this level or an
+/// earlier one, is not refined again. Levels only add poses: the winner is chosen among all
+/// fully refined poses so far (`pick`). The next level doubles `n`, down to `vmin`, while the
+/// level is unresolved: RANSAC found no pose, the winner's fitness is under MIN_OVERLAP, or a
+/// distinct runner-up comes within CLOSE of its rmse (ambiguous). An unresolved level whose
+/// refined poses all lie within SAME_POSE of poses refined before it ends the search as well.
+/// Returns the winner's ICP result (nothing more to refine) and warnings: still ambiguous
+/// where the search ended, or the winner's fitness under MIN_OVERLAP.
+fn global_init(src: &Cloud, tgt: &Cloud, pre_s: &Cloud, pre_t: &Cloud, fine: f32, coarse: f32, vmin: f32) -> (IcpResult, Vec<String>) {
+    let t0 = Instant::now();
+    let pyr = Pyramid::new(pre_s, pre_t, fine, coarse);
+    let stages = pyr.stages.len();
+    let gap = PoseGap::new(&pre_s.p);
+    // probe: points per cloud scale as 1/voxel²
+    let vp = 4.0 * vmin;
+    let np = voxel_down(src, vp).len().max(voxel_down(tgt, vp).len()) as f32;
+    eprintln!("    global probe: {np} pts at {vp} mm, ICP pyramid {:.1}s", t0.elapsed().as_secs_f32());
+    let mut n = GLOBAL_N0;
+    let mut tracks: Vec<Track> = vec![];
+    let mut level = 0;
+    let (v, npts) = loop {
+        level += 1;
+        let tl = Instant::now();
+        let mut v = vp * (np / n).sqrt();
+        if v < vmin * 1.25 {
+            v = vmin;
+        }
+        let last = v <= vmin;
+        let s = prep(src, v);
+        let g = prep(tgt, v);
+        let fs = fpfh::fpfh(&s, v * 5.0);
+        let ft = fpfh::fpfh(&g, v * 5.0);
+        let corr = fpfh::matches(&fs, &ft);
+        let mut cands = fpfh::ransac(&s, &g, &corr, v * 1.5, GLOBAL_ITERS, GLOBAL_K, &gap, RANSAC_SEP * v as f64);
+        let tr = tl.elapsed().as_secs_f32();
+        let head = format!("    global level {level}: voxel {v:.2} mm, {} / {} pts, {} correspondences", s.len(), g.len(), corr.len());
+        if cands.is_empty() {
+            if !last {
+                eprintln!("{head}, no RANSAC pose -> next level");
+                n *= 2.0;
+                continue;
+            }
+            if pick(&tracks, stages, &gap).is_some() {
+                eprintln!("{head}, no RANSAC pose");
+                break (v, (s.len(), g.len()));
+            }
+            cands.push(fpfh::Cand { t: identity(), inliers: 0 });
+        }
+        let starts: Vec<Mat4> = cands.iter().map(|c| c.t).collect();
+        let labels: Vec<String> = (0..cands.len()).map(|i| format!("level {level} pose {i}")).collect();
+        let earlier = tracks.len();
+        let ids = pyr.icp_many(&starts, &labels, FIT_FLOOR, WORSE, &gap, SAME_POSE, &mut tracks);
+        for (&i, c) in ids.iter().zip(&cands) {
+            tracks[i].inliers = c.inliers;
+            tracks[i].corr = corr.len();
+        }
+        let ends: Vec<usize> = ids.iter().map(|&i| root(&tracks, i)).collect();
+        let (best, rival) = pick(&tracks, stages, &gap).expect("a refined level leaves at least one track at the last stage");
+        let b = &tracks[best].last;
+        let ambiguous = rival.is_some_and(|r| tracks[r].last.rmse < CLOSE * b.rmse);
+        let weak = b.fitness < MIN_OVERLAP;
+        // a pose is new when no track refined before this level ended within SAME_POSE of it
+        let found: Vec<usize> = (0..earlier).filter(|&j| tracks[j].poses.len() == stages).collect();
+        let new_pose = ends.iter().any(|&e| e >= earlier && tracks[e].poses.len() == stages && found.iter().all(|&j| gap.rms(&tracks[j].last.t, &tracks[e].last.t) > SAME_POSE));
+        let stale = level > 1 && !new_pose;
+        eprintln!("{head}, {} poses, ransac {tr:.1}s, icp {:.1}s", cands.len(), tl.elapsed().as_secs_f32() - tr);
+        for (i, c) in cands.iter().enumerate() {
+            let (e, r) = (ends[i], &tracks[ends[i]].last);
+            let same = if e != ids[i] { format!(", same as {}", tracks[e].label) } else { String::new() };
+            let tag = if e == best {
+                "  <- pick".to_string()
+            } else if tracks[e].poses.len() < stages {
+                format!(", stopped at voxel {:.2}, {:.2} mm from pick", tracks[e].voxel, gap.rms(&r.t, &b.t))
+            } else {
+                format!(", {:.2} mm from pick", gap.rms(&r.t, &b.t))
+            };
+            eprintln!("      pose {i}: {} inliers -> fitness {:.3} rmse {:.4} mm ({} it){same}{tag}", c.inliers, r.fitness, r.rmse, r.iters);
+        }
+        let runner = rival.map(|r| format!(", runner-up {} rmse {:.4} mm, {:.2} mm away", tracks[r].label, tracks[r].last.rmse, gap.rms(&tracks[r].last.t, &b.t))).unwrap_or_default();
+        eprintln!("      pick so far: {} fitness {:.3} rmse {:.4} mm{runner}", tracks[best].label, b.fitness, b.rmse);
+        if !(ambiguous || weak) || last {
+            break (v, (s.len(), g.len()));
+        }
+        let why = if ambiguous { format!("runner-up within {CLOSE}x of its rmse") } else { format!("fitness under {MIN_OVERLAP}") };
+        if stale {
+            eprintln!("      unresolved ({why}), but no pose the earlier levels had not -> stop");
+            break (v, (s.len(), g.len()));
+        }
+        eprintln!("      unresolved ({why}) -> next level");
+        n *= 2.0;
+    };
+    let (best, rival) = pick(&tracks, stages, &gap).expect("the search ends with at least one refined track");
+    let b = &tracks[best];
+    eprintln!(
+        "    global: level {level}, voxel {v:.2} mm, {} / {} pts, pick {} fitness {:.3} rmse {:.4} mm, {} inliers of {} correspondences, {:.1}s",
+        npts.0, npts.1, b.label, b.last.fitness, b.last.rmse, b.inliers, b.corr, t0.elapsed().as_secs_f32()
+    );
+    let mut warnings = vec![];
+    if let Some(r) = rival.filter(|&r| tracks[r].last.rmse < CLOSE * b.last.rmse) {
+        let at = if v <= vmin { format!("down to voxel {v:.2} mm") } else { format!("at voxel {v:.2} mm, which found no pose the coarser levels had not") };
+        let o = &tracks[r];
+        warnings.push(format!(
+            "global registration ambiguous {at}: {} and {}, {:.1} mm apart, fit about equally (rmse {:.4} vs {:.4} mm, fitness {:.3} vs {:.3}); the lower rmse is used, check the merge coloured by scan",
+            b.label, o.label, gap.rms(&o.last.t, &b.last.t), b.last.rmse, o.last.rmse, b.last.fitness, o.last.fitness
+        ));
+    }
+    if b.last.fitness < MIN_OVERLAP {
+        warnings.push(format!(
+            "only {:.0}% of its points found a surface on the reference after global registration (under {:.0}%): probably a different object, or no surface shared with the reference; do not trust it in merged.ply. If the reference is the odd one out, try another --ref or align a subset of the scans",
+            100.0 * b.last.fitness, 100.0 * MIN_OVERLAP
+        ));
+    }
+    (b.last.clone(), warnings)
+}
+
+/// The winner among the tracks that ran every ICP stage: lowest rmse among those whose fitness
+/// is at least FIT_FLOOR of the best one's (ties by index), and the best of the others that is
+/// more than SAME_POSE away from it, if any.
+fn pick(tracks: &[Track], stages: usize, gap: &PoseGap) -> Option<(usize, Option<usize>)> {
+    let done: Vec<usize> = (0..tracks.len()).filter(|&j| tracks[j].poses.len() == stages).collect();
+    let fmax = done.iter().map(|&j| tracks[j].last.fitness).fold(0.0, f64::max);
+    let mut order: Vec<usize> = done.into_iter().filter(|&j| tracks[j].last.fitness >= FIT_FLOOR * fmax).collect();
+    order.sort_by(|&a, &b| tracks[a].last.rmse.total_cmp(&tracks[b].last.rmse).then(a.cmp(&b)));
+    let best = *order.first()?;
+    let rival = order.iter().copied().find(|&j| gap.rms(&tracks[j].last.t, &tracks[best].last.t) > SAME_POSE);
+    Some((best, rival))
 }
 
 fn align(a: &Args) -> Result<()> {
@@ -259,14 +500,24 @@ fn align(a: &Args) -> Result<()> {
     }
     let mut ts: Vec<Mat4> = vec![identity(); files.len()];
     let keep = a.u("keep", 0) > 0; // trust the scanner's own (marker) alignment: no ICP at all
+    let mut warnings = String::new();
     // 1) each scan onto the reference
     for i in 0..files.len() {
         if i == r0 || keep {
             continue;
         }
         eprintln!("  [{}] -> [{}]", files[i], files[r0]);
-        let init = if a.u("global", 0) > 0 { global_init(&raw[i], &raw[r0], a.f("voxel", 1.0))? } else { identity() };
-        ts[i] = icp_multiscale(&pre[i], &pre[r0], init, fine, a.f("coarse", 2.0), true).t;
+        ts[i] = if a.u("global", 0) > 0 {
+            let (r, w) = global_init(&raw[i], &raw[r0], &pre[i], &pre[r0], fine, a.f("coarse", 2.0), a.f("voxel", 1.0));
+            for w in w {
+                let line = format!("WARNING {}: {w}\n", files[i]);
+                eprint!("  {line}");
+                warnings.push_str(&line);
+            }
+            r.t
+        } else {
+            icp_multiscale(&pre[i], &pre[r0], identity(), fine, a.f("coarse", 2.0), true).t
+        };
     }
     // 2) each scan against the union of all the others: spreads the error instead of
     //    piling it on whichever pair happened to overlap least
@@ -307,7 +558,8 @@ fn align(a: &Args) -> Result<()> {
             c
         })
         .collect();
-    let mut rep = String::from("pairwise |point-to-plane| on overlap (normal-compatible, within 1 mm): p50 / p90 mm, overlap %\n");
+    let mut rep = warnings;
+    rep.push_str("pairwise |point-to-plane| on overlap (normal-compatible, within 1 mm): p50 / p90 mm, overlap %\n");
     for i in 0..al.len() {
         for j in 0..al.len() {
             if i != j {

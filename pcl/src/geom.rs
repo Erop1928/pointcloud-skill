@@ -212,6 +212,41 @@ pub fn rot(m: &Mat4, p: [f32; 3]) -> [f32; 3] {
     ]
 }
 
+/// How far apart two rigid poses put a cloud: the RMS distance between A·p and B·p over its
+/// points, from the cloud's centroid c and covariance S alone:
+/// mean |A p - B p|² = |A c - B c|² + tr(D S Dᵀ), D = R_A - R_B.
+pub struct PoseGap {
+    c: [f32; 3],
+    s: Matrix3<f64>,
+}
+
+impl PoseGap {
+    pub fn new(pts: &[[f32; 3]]) -> PoseGap {
+        let n = pts.len().max(1) as f64;
+        let mut m = Vector3::<f64>::zeros();
+        for p in pts {
+            m += v3(*p);
+        }
+        m /= n;
+        let mut s = Matrix3::<f64>::zeros();
+        for p in pts {
+            let d = v3(*p) - m;
+            s += d * d.transpose();
+        }
+        PoseGap { c: [m[0] as f32, m[1] as f32, m[2] as f32], s: s / n }
+    }
+
+    /// RMS displacement in mm between the cloud placed by `a` and by `b`
+    pub fn rms(&self, a: &Mat4, b: &Mat4) -> f64 {
+        let ca = apply(a, self.c);
+        let cb = apply(b, self.c);
+        let dc = v3(ca) - v3(cb);
+        let d = Matrix3::<f64>::from_fn(|i, j| a[i][j] - b[i][j]);
+        (dc.norm_squared() + (d * self.s * d.transpose()).trace()).max(0.0).sqrt()
+    }
+}
+
+#[derive(Clone)]
 pub struct IcpResult {
     pub t: Mat4,
     pub fitness: f64,
@@ -257,28 +292,30 @@ pub fn icp(src: &Cloud, tgt: &Cloud, init: Mat4, maxd: f32, iters: usize, min_do
         srt.select_nth_unstable_by(mid, |a, b| a.partial_cmp(b).unwrap());
         let sigma = 1.4826 * srt[mid];
         scale = (4.685 * sigma).max(1e-4).min(maxd as f64);
+        // summed over fixed chunks, then the chunk sums in order: the same rounding for any
+        // thread count
         let (ata, atb, sw, se) = corr
-            .par_iter()
-            .flatten()
-            .fold(
-                || (Matrix6::<f64>::zeros(), Vector6::<f64>::zeros(), 0.0, 0.0),
-                |(mut a, mut b, mut sw, mut se), (r, j, _)| {
-                    let u = r / scale;
-                    if u.abs() < 1.0 {
-                        let w = (1.0 - u * u).powi(2);
-                        let jv = Vector6::from_row_slice(j);
-                        a += w * jv * jv.transpose();
-                        b += -w * r * jv;
-                        sw += w;
-                        se += w * r * r;
-                    }
-                    (a, b, sw, se)
-                },
-            )
-            .reduce(
-                || (Matrix6::zeros(), Vector6::zeros(), 0.0, 0.0),
-                |x, y| (x.0 + y.0, x.1 + y.1, x.2 + y.2, x.3 + y.3),
-            );
+            .par_chunks(4096)
+            .map(|ch| {
+                ch.iter().flatten().fold(
+                    (Matrix6::<f64>::zeros(), Vector6::<f64>::zeros(), 0.0, 0.0),
+                    |(mut a, mut b, mut sw, mut se), (r, j, _)| {
+                        let u = r / scale;
+                        if u.abs() < 1.0 {
+                            let w = (1.0 - u * u).powi(2);
+                            let jv = Vector6::from_row_slice(j);
+                            a += w * jv * jv.transpose();
+                            b += -w * r * jv;
+                            sw += w;
+                            se += w * r * r;
+                        }
+                        (a, b, sw, se)
+                    },
+                )
+            })
+            .collect::<Vec<_>>()
+            .into_iter()
+            .fold((Matrix6::zeros(), Vector6::zeros(), 0.0, 0.0), |x, y| (x.0 + y.0, x.1 + y.1, x.2 + y.2, x.3 + y.3));
         let Some(ch) = ata.cholesky() else { break };
         let x = ch.solve(&atb);
         let r = nalgebra::Rotation3::from_euler_angles(x[0], x[1], x[2]).into_inner();

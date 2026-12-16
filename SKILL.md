@@ -61,7 +61,7 @@ python <skill>/scripts/crealityscan.py export "My scan" OUT # OUT/<project>_s<i>
    - Passes from one scanner project usually share a coordinate system to a few mm
      (check: equal bboxes). Then ICP from identity is enough. Passes with
      unrelated frames (separate projects, the part flipped and re-zeroed):
-     add `--global 1` (FPFH features + RANSAC, then ICP).
+     add `--global 1` (FPFH features + RANSAC, candidate poses refined by ICP; below).
    - **Two sides of a part (flipped between passes) overlap little — often 8–15 %.**
      ICP is then weakly constrained and drifts (0.77 mm in one round on a snap-fit case
      half), worse if a loose part moved between passes. If the scanner aligned the
@@ -73,6 +73,57 @@ python <skill>/scripts/crealityscan.py export "My scan" OUT # OUT/<project>_s<i>
      front half of a snap-fit case it gave 11–13 % overlap and p50 0.065 mm, while FPFH+RANSAC
      gave 70–74 % overlap and p50 0.024 mm. Low overlap after plain ICP is the
      tell; try `--global 1` before `--keep 1`.
+   - **How `--global 1` picks a pose.** It starts coarse: a voxel that leaves about 3000
+     points in the larger scan, FPFH features, RANSAC. The 5 best RANSAC poses that lie at
+     least 10 voxels apart (RMS over the scan) are each refined with the same multiscale
+     ICP as the rest of `align`, on the full 0.25 mm clouds. After each coarse ICP stage a
+     pose drops out when it reaches a pose another one reached after the same stage and
+     went on from (followed once, not twice), when its fitness is under 0.3 of the best
+     one, or when its rmse is over 2.5× the best. Levels only add poses: the winner is the lowest final rmse among all poses
+     refined so far, at any level. A level is unresolved when RANSAC found no pose, when
+     under 22 % of the winner's points found a surface, or when a different pose comes
+     within 1.2× of its rmse — a cylinder end for end, a square box turned 90°. Then the
+     next level doubles the points, down to `--voxel` (default 1 mm). An unresolved level
+     that found no pose the earlier levels had not (all its poses within 1 mm of ones
+     already refined) ends the search too: more points would not change the choice. The
+     result is the same for any thread count. The log of a rounded square box:
+
+         global probe: 657 pts at 4 mm, ICP pyramid 0.1s
+         global level 1: voxel 1.87 mm, 2813 / 2787 pts, 385 correspondences, 5 poses, ransac 0.1s, icp 1.4s
+           pose 0: 18 inliers -> fitness 0.392 rmse 0.2265 mm (36 it)  <- pick
+           pose 1: 13 inliers -> fitness 0.406 rmse 0.2454 mm (40 it), 57.69 mm from pick
+           ...
+           pose 4: 8 inliers -> fitness 0.038 rmse 1.9615 mm (2 it), stopped at voxel 2.00, 88.06 mm from pick
+           pick so far: level 1 pose 0 fitness 0.392 rmse 0.2265 mm, runner-up level 1 pose 1 rmse 0.2454 mm, 57.69 mm away
+           unresolved (runner-up within 1.2x of its rmse) -> next level
+         global level 2: voxel 1.32 mm, 5473 / 5406 pts, 744 correspondences, 5 poses, ransac 0.1s, icp 0.3s
+           pose 0: 17 inliers -> fitness 0.392 rmse 0.2265 mm (36 it), same as level 1 pose 0, 44.91 mm from pick
+           pose 1: 13 inliers -> fitness 0.888 rmse 1.5634 mm (40 it), stopped at voxel 2.00, 43.43 mm from pick
+           pose 2: 15 inliers -> fitness 0.316 rmse 0.0425 mm (40 it)  <- pick
+           ...
+           pick so far: level 2 pose 2 fitness 0.316 rmse 0.0425 mm, runner-up level 1 pose 0 rmse 0.2265 mm, 44.91 mm away
+         global: level 2, voxel 1.32 mm, 5473 / 5406 pts, pick level 2 pose 2 fitness 0.316 rmse 0.0425 mm, 15 inliers of 744 correspondences, 2.0s
+
+     `stopped at voxel` — dropped after that ICP stage, its numbers are from there;
+     `same as level L pose P` — reached a pose already refined, not refined again;
+     `pick so far` — the winner over all levels up to this one;
+     `unresolved (...) -> next level` — the level did not decide; `... -> stop` — it did
+     not decide and found nothing new, so the search ends there. Level 1 here picked a
+     wrong turn of the box, but another turn came within 1.2× of its rmse; level 2 found
+     the right one at a fifth of that rmse.
+   - **`WARNING <scan>:` lines** open `report.txt` (and appear in the log). *Ambiguous
+     down to voxel 1.00 mm* or *ambiguous at voxel N mm, which found no pose the coarser
+     levels had not*: two different poses fit about equally; the lower rmse is
+     used — look at the merge coloured by scan and decide on a chiral feature, as for a
+     near-symmetric part above. *Only N % of its points found a surface on the
+     reference* (under 22 %): the scan probably shows a different object or shares no
+     surface with the reference, and its place in `merged.ply` is not to be trusted. When
+     several scans get it, the reference may be the odd one out: try another `--ref` or
+     align a subset of the scans. Correctly registered Creality Scan sessions reached
+     26–96 %, and two sides of a flipped part (8–15 % overlap, above) fall under the line
+     too: check such a scan with sections against the others before dropping it. The
+     line does not catch a small scan of another object laid onto a large reference with
+     a table or clutter in it: such a scan finds 20–45 % somewhere on it.
    - It registers every pass to `--ref` (default the first), then refines each pass
      against the UNION of all others for `--rounds` rounds, so the error is spread
      instead of piled on the pair that overlaps least.
