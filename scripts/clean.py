@@ -5,10 +5,13 @@ to the object from one scan session cloud.
 
     import clean
     res = clean.detect(P, N)          P, N: N x 3 arrays (mm, unit normals); a dict to clean, a refusal
-                                      {"refused", "candidates"}, or None when there is no support plane
+                                      {"refused", "candidates"}, or None when there is nothing to delete
     res = clean.detect(P, N, plane=3) cut along candidate 3 (ids from a refusal); plane="none": nothing
     clean.render_candidates(P, N, res, PNG)   the refusal's picture: candidate planes with their ids
     clean.clean_file(IN, OUT, render=None, plane=None)
+    drop, k = clean.detached(P)       indices of the points in k pieces not attached to the object, on
+                                      any cloud, raw or fused (step 3's rule without a plane, below)
+    clean.drop_detached(PLY, render=None)   rewrite a PLY, cloud or mesh, without them
 
 The support plane is chosen automatically only in clear cases; otherwise detect() refuses with a
 one-line reason and the candidate planes, and whoever runs it picks one (or none) from the picture.
@@ -25,7 +28,8 @@ OUT   the kept points with every vertex property byte-for-byte as in IN, in IN's
       candidate planes with their ids (render_candidates).
 --plane ID|none   cut along candidate ID without choosing, or delete nothing.
 
-A cloud with no support plane has nothing to delete: OUT is a copy of IN.
+A cloud with no support plane loses only small pieces not attached to its largest piece (step 3
+without a plane); with none of those, OUT is a copy of IN.
 
 Method:
 1. find the plane the object stands on, in clear cases only. A plane carries the scene if the scene
@@ -37,7 +41,8 @@ Method:
    covered by the object); clearly not one past the other thresholds; unclear in between. The
    highest clear support is taken (the turntable over the table) unless an unclear one lies higher
    or a carrying plane is tilted to it: then detect() refuses. No carrying plane but faces clearly
-   of the object: nothing to delete;
+   of the object: steps 2 and 3 are skipped; only what detached() finds goes: pieces smaller than
+   SPECK_SHARE of the largest piece and not attached to it;
 2. drop everything below plane + h, h = upper tail of the plane's own residuals + one point spacing:
    that removes the turntable / table surface, the contact strip and all below;
 3. split what is left into connected pieces; keep the largest piece that stands on the plane plus
@@ -100,8 +105,8 @@ def write_ply(path, head, V, keep, F):
     Vk = V[keep]
     Fk = None
     if F is not None:
-        remap = np.full(len(V), -1, np.int64)
-        remap[keep] = np.arange(keep.sum())
+        remap = np.full(len(V), -1, np.int32)  # PLY indices are int32; half the memory on 18 M faces
+        remap[keep] = np.arange(keep.sum(), dtype=np.int32)
         Fr = remap[F]
         Fk = Fr[(Fr >= 0).all(1)].astype("<i4")
     out = []
@@ -197,6 +202,14 @@ def footprint(U, cell):
     return Delaunay(pts[hull.vertices]), hull.volume
 
 
+def spacing(P, rng):
+    """Point spacing: the median nearest-neighbour distance over a sample of 20 000 points."""
+    s = rng.choice(len(P), min(20000, len(P)), replace=False)
+    # a tree built without balancing gives the same distances, several times faster on 9 M points
+    tree = cKDTree(P, balanced_tree=False, compact_nodes=False)
+    return float(np.median(tree.query(P[s], k=2)[0][:, 1]))
+
+
 def components(X, r):
     """Connected pieces of points X: points in the same or touching voxels of size r are linked."""
     k = np.floor((X - X.min(0)) / r).astype(np.int64) + 1
@@ -263,6 +276,11 @@ UNDER_OK, UNDER_NOT = 0.1, 1.0
 #   turntables 0.39-86 (0.39 under a case covering 71% of it); the object's own base 0.06; tables
 #   under a turntable 0.05-0.83 (they lie lower and do not matter then).
 BEYOND_OK, BEYOND_NOT = 0.25, 0.1
+# with no support plane, a piece not attached to the largest one is dropped only if it is smaller
+# than this share of the largest piece; a larger one may be a second object and stays. Measured:
+#   streaks and table remnants 0.0015 at most in hand-cleaned clouds, 0.0023 in a fused one; the
+#   tip of a tool lying in its stand, 0.0062 and 4 links away, is kept by the hull test instead.
+SPECK_SHARE = 0.01
 
 # classes of detect()'s `classes`
 KEPT, BELOW, STRIP, PIECES = 0, 1, 2, 3
@@ -277,11 +295,8 @@ def candidates(P, N):
     mm2), load (coarse voxels on its air side), carries (the scene stands on it and nothing is
     behind it within its footprint), and for those that carry: under, beyond, verdict
     ("support", "unclear", "rejected"; "-" for the rest)."""
-    n_all = len(P)
     rng = np.random.default_rng(0)
-    # point spacing: median nearest-neighbour distance over a sample
-    s = rng.choice(n_all, min(20000, n_all), replace=False)
-    sp = float(np.median(cKDTree(P).query(P[s], k=2)[0][:, 1]))
+    sp = spacing(P, rng)
     diag = float(np.linalg.norm(np.ptp(P, 0)))
     v = max(diag / 400, 4 * sp)        # coarse voxel: ~400 cells across the scene
     Q, M = voxel_down(P, N, v)
@@ -363,6 +378,53 @@ def _public(cands):
     return [{"normal": [float(x) for x in c["normal"]], **{k: c[k] for k in keys if k in c}} for c in cands]
 
 
+def detached(P, sp=None):
+    """The pieces of cloud P (N x 3, mm; a raw or a fused cloud) not attached to the object. P is
+    split into connected pieces (link 4 x spacing, as step 3; `sp` is measured when None); a piece
+    goes if it has under 10 points, or if it is smaller than SPECK_SHARE of the largest piece, its
+    nearest point is farther than 3 x link from it and it is not inside its convex hull (the tip of
+    a tool lying in its stand is). Returns the indices into P to delete and the number of pieces."""
+    if sp is None:
+        sp = spacing(P, np.random.default_rng(0))
+    link = 4 * sp
+    nc, lab = components(P, link)
+    size = np.bincount(lab, minlength=nc)
+    main = int(np.argmax(size))
+    keep_lab = size >= max(10, SPECK_SHARE * size[main])
+    # each piece's points in their order in P, without a pass over P per piece
+    order = np.argsort(lab, kind="stable")
+    start = np.concatenate([[0], np.cumsum(size)])
+    Xm = P[order[start[main]:start[main + 1]]]
+    Xm = Xm[:: max(1, len(Xm) // 400000)]
+    tm, hull = cKDTree(Xm), None
+    for k in np.flatnonzero((size >= 10) & ~keep_lab):
+        Xk = P[order[start[k]:start[k + 1]]][:: max(1, int(size[k]) // 2000)]
+        keep_lab[k] = tm.query(Xk, k=1)[0].min() <= 3 * link
+        if not keep_lab[k]:  # inside the largest piece's hull: a part of it, like step 3's "under"
+            hull = Delaunay(Xm[ConvexHull(Xm).vertices]) if hull is None else hull
+            keep_lab[k] = (hull.find_simplex(Xk) >= 0).mean() > 0.9
+    return np.flatnonzero(~keep_lab[lab]), int((~keep_lab).sum())
+
+
+def _pieces_only(P, drop, cands):
+    """A cleaning of the points `drop` alone (nothing below, no strip, `plane` None), framed for
+    render_sheet by the candidate plane with the most on its air side, carrying ones first."""
+    ref = max(cands, key=lambda cd: (cd["carries"], cd["load"]), default=None)
+    n, c = (ref["normal"], ref["origin"]) if ref else (np.array([0.0, 0.0, 1.0]), P.mean(0))
+    classes = np.full(len(P), KEPT, np.int8)
+    classes[drop] = PIECES
+    return {"delete": drop, "classes": classes, "normal": n, "origin": c, "plane": None,
+            "candidates": _public(cands),
+            "summary": {"points": len(P), "kept": len(P) - len(drop), "below": 0, "strip": 0,
+                        "pieces": len(drop), "layer_mm": 0.0, "plane_d_mm": float("nan"), "plane": None}}
+
+
+def specks(P, cands, ctx):
+    """No support plane: a cleaning of what detached() finds, or None if it finds nothing."""
+    drop, _ = detached(P, ctx["sp"])
+    return _pieces_only(P, drop, cands) if len(drop) else None
+
+
 def detect(P, N, plane=None):
     """What to delete from the cloud P (N x 3, mm) with unit normals N (N x 3).
 
@@ -373,8 +435,9 @@ def detect(P, N, plane=None):
         below, strip, pieces, layer_mm, plane_d_mm, plane);
       a refusal: {"refused": one-line reason, "candidates": [...], "eps_mm", "delete": no indices};
         an agent picks a candidate id from render_candidates()'s picture, or "none";
-      None: no plane carries the scene except faces that are clearly the object's own (a session
-        cleaned by hand, or no table at all): nothing to delete.
+      with no plane carrying the scene except faces that are clearly the object's own (a session
+        cleaned by hand, or no table at all): specks() - a cleaning of small pieces not attached to
+        the largest one (`plane` None, nothing below, no strip), or None when there are none.
     plane=<candidate id>: cut along that candidate, no choice. plane="none": delete nothing
       (`delete` empty, `plane` "none")."""
     n_all = len(P)
@@ -389,7 +452,7 @@ def detect(P, N, plane=None):
         S, why = choose(cands, ctx)
         if S is None:
             if why is None:
-                return None
+                return specks(P, cands, ctx)
             return {"refused": why, "candidates": _public(cands), "eps_mm": ctx["eps"],
                     "delete": np.empty(0, np.int64)}
     else:
@@ -468,8 +531,9 @@ def normals_mm(V):
 
 def clean_file(src, dst, render=None, plane=None):
     """Write `src` without what detect(plane=plane) deletes to `dst` (a copy when nothing is deleted:
-    no support plane, a refusal, plane "none"). Returns the summary of detect(), None when there was
-    no support plane, or on a refusal {"refused", "candidates", "points", "kept"} (kept == points).
+    no support plane and no loose pieces, a refusal, plane "none"). Returns the summary of detect(),
+    None when detect() found nothing to delete, or on a refusal {"refused", "candidates", "points",
+    "kept"} (kept == points).
     The picture to `render`: render_sheet() when it cleans, render_candidates() on a refusal."""
     head, V, F = read_ply(src)
     P, N = normals_mm(V)
@@ -483,6 +547,34 @@ def clean_file(src, dst, render=None, plane=None):
     if cleans and render:
         render_sheet(render, P, N, res)
     return res and res["summary"]
+
+
+def drop_detached(path, render=None):
+    """Rewrite the PLY `path` (a cloud or a mesh, e.g. a fused session) without what detached()
+    finds; a face goes with any of its corners. The picture to `render` first (render_sheet,
+    framed by the candidate planes of a sample of the cloud) when something goes; the file is
+    untouched when nothing goes or anything fails. Returns {"points", "kept", "pieces"}."""
+    head, V, F = read_ply(path)
+    P = np.stack([V["x"], V["y"], V["z"]], 1).astype(np.float64)
+    drop, pieces = detached(P)
+    out = {"points": len(P), "kept": len(P) - len(drop), "pieces": pieces}
+    if not len(drop):
+        return out
+    if render:  # on every k-th point: the picture shows under 1 M points anyway
+        k = max(1, len(P) // 1000000)
+        Ps, Ns = normals_mm(V[::k])
+        res = _pieces_only(P, drop, candidates(Ps, Ns)[0])
+        render_sheet(render, Ps, Ns, dict(res, classes=res["classes"][::k]))
+    keep = np.ones(len(P), bool)
+    keep[drop] = False
+    tmp = path + ".tmp"
+    try:
+        write_ply(tmp, head, V, keep, F)
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            os.remove(tmp)
+    return out
 
 
 # distinct colours of candidate planes in render_candidates(), by id
@@ -605,7 +697,8 @@ def render_candidates(P, N, result, png):
 
 def render_sheet(path, P, N, res):
     """One picture: the cloud before, removed parts coloured (grey below the plane, red the strip,
-    orange pieces not attached), and after, in the frame of the support plane, four views each."""
+    orange pieces not attached), and after, in the frame of the support plane (with none, the frame
+    _pieces_only() picked), four views each."""
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
     import pcv
     from PIL import Image, ImageDraw
@@ -622,8 +715,10 @@ def render_sheet(path, P, N, res):
     pal = np.array([[70, 140, 215], [120, 120, 120], [220, 40, 40], [240, 150, 30]], float)
     views = [("side A", (90, 3)), ("side B", (0, 3)), ("oblique", (235, 35)), ("top", (0, 90))]
     rows = []
-    for mask, label in ((np.ones(len(X), bool), f"before: {s['points']} points, grey below the plane {s['below']}, "
-                                                f"red strip 0..{s['layer_mm']:.2f} mm {s['strip']}, orange not attached {s['pieces']}"),
+    removed = (f"grey below the plane {s['below']}, red strip 0..{s['layer_mm']:.2f} mm {s['strip']}, "
+               if s.get("plane") is not None else "")
+    for mask, label in ((np.ones(len(X), bool), f"before: {s['points']} points, {removed}"
+                                                f"orange not attached {s['pieces']}"),
                         (cls == KEPT, f"after: {s['kept']} points")):
         step = max(1, int(mask.sum()) // 900000)
         ims = []
@@ -660,13 +755,16 @@ if __name__ == "__main__":
     except ValueError as e:
         sys.exit(str(e))
     if s is None:
-        print("no support plane found: nothing to delete, copied as is")
+        print("no support plane and no loose pieces: nothing to delete, copied as is")
     elif "refused" in s:
         print(f"refused, copied as is: {s['refused']}\n"
               f"pick the support with --plane <id> (or --plane none) from the picture")
         sys.exit(2)
     elif s.get("plane") == "none":
         print("--plane none: nothing deleted, copied as is")
+    elif s.get("plane") is None:
+        print(f"no support plane: deleted {s['pieces']} points of small pieces not attached to the object; "
+              f"kept {s['kept']} -> {a[1]}")
     else:
         print(f"deleted {s['points'] - s['kept']} of {s['points']} points: {s['below']} below the plane, "
               f"{s['strip']} in the 0..{s['layer_mm']:.3f} mm strip, {s['pieces']} not attached; "

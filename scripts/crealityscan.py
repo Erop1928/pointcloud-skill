@@ -12,7 +12,9 @@
                                                          for Fusion in the app; a session the app
                                                          has not fused loses the turntable and
                                                          background first (clean.py), <project>_s<i>_clean.png
-                                                         shows what went; when the detector cannot
+                                                         shows what went; <project>_s<i>_detached.png,
+                                                         the small pieces of the fused cloud not
+                                                         attached to the object; when the detector cannot
                                                          tell which plane the object stands on, nothing
                                                          is fused, <project>_s<i>_planes.png numbers the
                                                          candidates and the index says how to answer with
@@ -41,7 +43,9 @@ Layout (Creality Scan 4.x, Pika / Otter / Raptor, Orbbec engine):
                                            project for sessions the app has not fused: it deletes
                                            the turntable and background from the clone's raw cloud
                                            first, then fuses at a voxel no finer than the minimum
-                                           the library allows for the cleaned scan
+                                           the library allows for the cleaned scan; export then
+                                           drops the small pieces of that fused cloud not attached
+                                           to the object, which fusion brings back
     <project>/<data_dir>/result/Mesh.ply   a mesh of merged sessions, if any
     <project>/<session>/resources.obscan   SQLite: raw frames (bfp_*), poses (tf), markers (bfm),
                                            intrinsics. Its blobs are encrypted (aes256.dll ships
@@ -181,7 +185,7 @@ def cmd_export(proj, outdir, fused=False, sheet=True, planes=None):
             voxel = f": {v} requested, then changed by the library itself" if r.get("library_changed_voxel") else f" at {v}"
             lines.append(f"s{i} fused here by Creality Scan's library{voxel} (super detail on, library default "
                          f"{r['default_voxel']:.4f} mm, {r['seconds']:.0f} s) -> {dst}  (session {sid})")
-            lines.append(f"s{i}: {_clean_text(c, 'the raw cloud', ' before fusion')}")
+            lines.append(f"s{i}: {_clean_text(c, 'the raw cloud', ' before fusion')}; {_detached_text(_drop_detached(dst))}")
         else:
             # the raw scan cloud, cleaned like the fused ones, and a request for the app's Fusion
             raw = os.path.isfile(os.path.join(rd, "model.ply"))
@@ -255,9 +259,38 @@ def _clean_text(c, cloud, when):
     if not c["removed"]:
         return "cleaning: nothing to remove"
     pic = f"picture {c['png']}" if "png" in c else f"picture not saved: {c.get('png_error', 'none made')}"
+    if c.get("plane") is None:
+        return (f"no support plane found: removed {c['removed']} of {cloud}'s {c['points']} points{when}, small "
+                f"pieces not attached to the object; a turntable or table, if any, is still in, {pic}")
     return (f"cleaned: removed {c['removed']} of {cloud}'s {c['points']} points{when} "
             f"({c['below']} below the support plane, {c['strip']} within {c['layer_mm']:.2f} mm above the plane "
             f"(the turntable surface and the object's contact), {c['pieces']} not attached to the object), {pic}")
+
+
+def _drop_detached(dst):
+    """Fusion brings back fragments the raw cloud did not have: rewrite the fused cloud `dst`
+    without its pieces not attached to the object (clean.drop_detached). Its result plus `seconds`
+    and `png`, the before/after picture, when something went; {"error": ...} leaves `dst` as fused."""
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    t, png = time.time(), dst[:-4] + "_detached.png"
+    try:
+        import clean
+        d = clean.drop_detached(dst, render=png)
+    except Exception as e:
+        return {"error": f"{type(e).__name__}: {e}"}
+    d["seconds"] = time.time() - t
+    if d["kept"] < d["points"]:
+        d["png"] = png
+    return d
+
+
+def _detached_text(d):
+    if "error" in d:
+        return f"after fusion: detached pieces NOT removed, the fused cloud is as the library made it: {d['error']}"
+    if d["kept"] == d["points"]:
+        return f"after fusion: no detached pieces ({d['seconds']:.0f} s)"
+    return (f"after fusion: removed {d['points'] - d['kept']} of the fused cloud's {d['points']} points in "
+            f"{d['pieces']} pieces not attached to the object ({d['seconds']:.0f} s), picture {d['png']}")
 
 
 def _sheet(ply):

@@ -53,11 +53,17 @@ python <skill>/scripts/crealityscan.py export "My scan" OUT # OUT/<project>_s<i>
   in the app. It finds the plane the object stands on and drops everything below it, a
   ~0.6 mm strip above it where the object touches it (the object's own bottom at the
   contact goes with the strip), and every piece not attached to the object; a marker
-  anchor touching the object stays. A cloud with no support plane loses nothing. Fusion
+  anchor touching the object stays. A cloud with no support plane loses only the small
+  pieces not attached to the object. Fusion
   takes 0.5–5 min per session on an M4 laptop (262 s for 5 100 frames), so give export
   minutes when several sessions need it. index.txt says it was fused here and at what
   voxel, and what the cleaning removed; `<project>_s<i>_clean.png` shows the cloud before
   (grey below the plane, red the strip, orange the pieces dropped) and after: look at it.
+  Fusion brings back fragments the raw cloud did not have (streaks at the level of the
+  table that was cut off), so export then drops the small pieces (under 1 % of the object)
+  of the fused cloud not attached to it: the session's line says how many ("after
+  fusion: ..."), and
+  `<project>_s<i>_detached.png` shows them.
   When the detector cannot tell which plane the object stands on, export fuses nothing,
   exits with code 2 and index.txt has a REFUSED line with the reason for each such session
   and `<project>_s<i>_planes.png`, the candidate planes with their ids: open the picture,
@@ -68,7 +74,8 @@ python <skill>/scripts/crealityscan.py export "My scan" OUT # OUT/<project>_s<i>
   The detector cuts only by a plane that has almost nothing under it and reaches well
   beyond what stands on it; a base or ledge of the part that looks like a table from above
   leads to a refusal, and the answer is then the table's id, never the part's. A turntable
-  almost entirely covered by a large part may be left in ("cleaning: nothing to remove").
+  almost entirely covered by a large part may be left in ("cleaning: nothing to remove" or
+  "no support plane found").
   When `_clean.png` shows a wrong cut or the table left in, clean that session in the app
   by hand AND press Fusion there, then export again: export copies app-fused sessions as
   they are, while a session the app has not fused is cleaned again by the detector. When the scan's minimum still held the voxel
