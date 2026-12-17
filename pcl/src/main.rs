@@ -4,6 +4,7 @@ mod geom;
 mod grid;
 mod io;
 mod planes;
+mod sheet;
 mod trim;
 
 use anyhow::{bail, Result};
@@ -24,7 +25,7 @@ const HELP: &str = "pcl <command> [args] [--flag value]
   align  OUTDIR FILE... [--global 0] [--keep 0] [--fine 0.25] [--rounds 3] [--merge 0.1] [--ref 0]
                                        register N scans of one object into the frame of scan REF,
                                        refine each against the union of the others, merge without
-                                       each scan's edge band where another covers it
+                                       each scan's edge band where another covers it, sheet.png
   dist   A B [--max 2] [--out A_dev.ply]
                                        A->B signed point-to-plane distance stats, deviation as tag (um)
   mesh   OUT.stl FILE.stl[:T.txt]... [--voxel 0.25] [--T frame.txt]
@@ -571,6 +572,7 @@ fn align(a: &Args) -> Result<()> {
             }
         }
     }
+    rep.push_str("sheet.png: one row per scan, alone in the reference frame, in its colour; the last row merged.ply coloured by scan.\n  The same four views and framing down each column: a feature must sit at the same place in every row\n");
     print!("{rep}");
     std::fs::write(format!("{out}/report.txt"), &rep)?;
     // 4) transforms, aligned clouds, merged cloud (tag = scan index) of the raw scans, each
@@ -591,7 +593,8 @@ fn align(a: &Args) -> Result<()> {
     }
     eprintln!("  merged: {nraw} raw -> {} at {mv} mm, sor removed {outliers}", m.len());
     write_ply(&format!("{out}/merged.ply"), &m)?;
-    println!("wrote {out}/T*.txt, aligned*.ply, merged.ply ({} pts), report.txt", m.len());
+    sheet::write(&format!("{out}/sheet.png"), &placed, &m)?;
+    println!("wrote {out}/T*.txt, aligned*.ply, merged.ply ({} pts), sheet.png, report.txt", m.len());
     Ok(())
 }
 
