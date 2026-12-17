@@ -44,9 +44,14 @@ python <skill>/scripts/crealityscan.py export "My scan" OUT # OUT/<project>_s<i>
   app has fused it (Fusion). A session the app has not fused, export fuses itself on
   macOS with Creality Scan installed: `crealityfuse.py` runs the app's scan library on an
   APFS clone of the project (the owner's folder is only read), super detail on, the
-  library's default voxel capped at 0.06 mm, 35–90 s per session on an M4 laptop, so
-  give export minutes when several sessions need it; index.txt says it was fused here
-  and at what voxel. Elsewhere, or when that fails,
+  library's default voxel capped at 0.06 mm but not below the finest voxel the library
+  allows for the scan as it is: 0.09–0.1 mm while a whole turntable and background are
+  left in, 0.04–0.05 mm for the same sessions after deleting them in the app. Fusion
+  takes 0.5–5 min per session on an M4 laptop (262 s for 5 100 frames), so give export
+  minutes when several sessions need it. index.txt says it was fused here and at what
+  voxel; when the scan's minimum held the voxel above 0.06 mm, the line asks for the
+  turntable and background to be deleted in the app: relay it to the owner. Elsewhere,
+  or when fusion fails,
   export copies the raw `result/model.ply` (x y z intensity nx ny nz, ~0.07–0.14 mm
   spacing) and prints a line asking for Fusion on that session in the app: relay it to
   the owner. `pcl` and `pcv` read either file as is. Fusion rebuilds the session

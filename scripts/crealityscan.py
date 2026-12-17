@@ -7,7 +7,7 @@
                                                          fused the session; else, on macOS with
                                                          Creality Scan installed, the session fused
                                                          here by the app's library (crealityfuse.py,
-                                                         ~35-90 s per session); else, or if that
+                                                         0.5-5 min per session); else, or if that
                                                          fails, the raw model.ply and a line asking
                                                          for Fusion in the app. A 4-view picture per
                                                          session and index.txt; --fused also copies
@@ -31,7 +31,8 @@ Layout (Creality Scan 4.x, Pika / Otter / Raptor, Orbbec engine):
                                            vertex spacing. Pieces deleted from the fused mesh are gone
                                            from it only; pieces missing from model.ply may come back.
                                            crealityfuse.py runs the same Fusion on a clone of the
-                                           project for sessions the app has not fused
+                                           project for sessions the app has not fused, at a voxel
+                                           of 0.09-0.1 mm while a whole turntable is left in
     <project>/<data_dir>/result/Mesh.ply   a mesh of merged sessions, if any
     <project>/<session>/resources.obscan   SQLite: raw frames (bfp_*), poses (tf), markers (bfm),
                                            intrinsics. Its blobs are encrypted (aes256.dll ships
@@ -145,7 +146,7 @@ def cmd_export(proj, outdir, fused=False, sheet=True):
         sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
         import crealityfuse
         if crealityfuse.available() is None:
-            print(f"fusing {', '.join(f's{i}' for i in unfused)} with Creality Scan's library, ~35-90 s each ...", flush=True)
+            print(f"fusing {', '.join(f's{i}' for i in unfused)} with Creality Scan's library, 0.5-5 min each ...", flush=True)
         done = crealityfuse.fuse(proj, {ids[i]: dsts[i] for i in unfused})
     for i, sid in enumerate(ids):
         rd, dst, r = os.path.join(proj, sid, "result"), dsts[i], done.get(sid)
@@ -153,8 +154,11 @@ def cmd_export(proj, outdir, fused=False, sheet=True):
             shutil.copyfile(os.path.join(rd, "Fused.ply"), dst)
             lines.append(f"s{i} Fused.ply -> {dst}  (session {sid})")
         elif "path" in r:
-            voxel = (f": voxel {r['voxel']:.4f} mm requested, then changed by the library itself"
-                     if r.get("library_changed_voxel") else f" at voxel {r['voxel']:.4f} mm")
+            v = f"voxel {r['voxel']:.4f} mm"
+            if r["voxel"] > r["wanted_voxel"] + 1e-6:  # the scan's minimum limited it
+                v += (f" (the finest Creality Scan allows with the turntable and background left in the scan: "
+                      f"delete them in the app and export again for {r['wanted_voxel']:.4g} mm)")
+            voxel = f": {v} requested, then changed by the library itself" if r.get("library_changed_voxel") else f" at {v}"
             lines.append(f"s{i} fused here by Creality Scan's library{voxel} (super detail on, library default "
                          f"{r['default_voxel']:.4f} mm, {r['seconds']:.0f} s) -> {dst}  (session {sid})")
         else:

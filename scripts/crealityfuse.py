@@ -15,11 +15,15 @@ or the caller gets SIGTERM or Ctrl-C while it runs (the child is killed first). 
 of the caller leaves the clone and the child behind. The owner's project folder is only
 read.
 
-Every session gets super detail on and the library's default voxel for that mode, at most
-0.06 mm. A result holds `path`, `voxel` (the voxel requested, mm), `default_voxel` (the
-library's default), `seconds`, and `library_changed_voxel` when the library asked to change
-the voxel during fusion and the change was accepted; or `error` when the session was not
-fused.
+Every session gets super detail on and the library's default voxel, at most 0.06 mm, but
+never below the scan's minimum with super detail on. The library sets each scan's allowed
+voxel range from what is left in the scan (the app's voxel slider shows the same range):
+with a whole turntable and background left in, the minimum was 0.09-0.1 mm; after deleting
+them in the app, 0.04-0.05 mm for the same sessions. A result holds `path`, `voxel` (the
+voxel requested, mm), `wanted_voxel` (the voxel without the scan's minimum),
+`default_voxel` (the library's default), `seconds`, and `library_changed_voxel` when the
+library asked to change the voxel during fusion and the change was accepted; or `error`
+when the session was not fused.
 
 Library calls, in the order Creality Scan 4.3.5 makes them (liborbbec_scan under
 /Applications/CrealityScan.app/Contents/PlugIns):
@@ -30,6 +34,8 @@ Library calls, in the order Creality Scan 4.3.5 makes them (liborbbec_scan under
        obscan_scan_config_super_detail(true), obscan_scan_get_default_opt_to_mesh_config,
        obscan_scan_optimization_to_mesh (the library writes <session>/result/Fused.ply)
     -> obscan_session_destroy -> obscan_context_destroy
+Here obscan_scan_get_infomation, which gives the scan's voxel range, is called after
+obscan_scan_config_super_detail; where the app calls it was not traced.
 The import needs the project as the app left it (an already fused session without its
 Fused.ply is dropped from the import), which the clone provides.
 """
@@ -161,6 +167,7 @@ def _load(path):
         "obscan_session_get_scans_size": [c_void_p, POINTER(c_int)],
         "obscan_session_get_scan_handle_with_index": [c_void_p, c_int, POINTER(c_void_p)],
         "obscan_scan_get_data_absolute_dir": [c_void_p, POINTER(c_void_p)],
+        "obscan_scan_get_infomation": [c_void_p, c_void_p],
         "obscan_scan_get_default_opt_to_mesh_config": [c_void_p, POINTER(OptConfig)],
         "obscan_scan_config_super_detail": [c_void_p, c_bool],
         "obscan_scan_optimization_to_mesh": [c_void_p, PROGRESS_CB, OptConfig, STATUS_CB],
@@ -183,15 +190,26 @@ def _check(status, what):
         raise LibraryError(f"{what} returned {status & 0xffffffff:#x}")
 
 
+def _voxel_range(lib, scan):
+    """opt_voxel_size_range of OBScanInformation (min, max in mm): the two floats just before
+    the struct's bools, which start at byte 48 (super_detail_state at byte 51 flips with
+    obscan_scan_config_super_detail). The dump gives the field order, not the array sizes."""
+    buf = ctypes.create_string_buffer(64)
+    _check(lib.obscan_scan_get_infomation(scan, buf), "obscan_scan_get_infomation")
+    return c_float.from_buffer_copy(buf.raw[40:44]).value, c_float.from_buffer_copy(buf.raw[44:48]).value
+
+
 def _log_errors(log_dir, offset):
-    """ERROR lines the library logged after byte `offset` of its scan log, colour codes stripped."""
+    """ERROR lines the library logged after byte `offset` of its scan log, without the
+    [time][level][thread][src] prefix and colour codes."""
     logs = sorted(glob.glob(os.path.join(log_dir, "scan_log_*.txt")))
     if not logs:
         return []
     with open(logs[-1], "rb") as f:
         f.seek(offset)
         text = f.read().decode("utf-8", "replace")
-    return [re.sub(r"\x1b\[[0-9;]*m", "", l.split("] ", 4)[-1]).strip() for l in text.splitlines() if "[ERROR]" in l]
+    return [re.sub(r"\x1b\[[0-9;]*m", "", re.sub(r"^(\[[^\]]*\]){4} ", "", l)).strip()
+            for l in text.splitlines() if "[ERROR]" in l]
 
 
 def _log_size(log_dir):
@@ -278,8 +296,11 @@ def _run(proj, res_path, sids):
                 _check(lib.obscan_scan_config_super_detail(scan, True), "obscan_scan_config_super_detail")
                 d = OptConfig()
                 _check(lib.obscan_scan_get_default_opt_to_mesh_config(scan, byref(d)), "get_default_opt_to_mesh_config")
-                opt = OptConfig(d.compute_speed, min(d.voxel_size, MAX_VOXEL_MM), d.credible_ratio,
-                                d.remove_markers & 0xff, EXPORT_FORMAT_PLY)
+                wanted = min(d.voxel_size, MAX_VOXEL_MM)
+                lo, _ = _voxel_range(lib, scan)
+                # never below the finest voxel the library accepts for this scan
+                opt = OptConfig(d.compute_speed, max(wanted, lo), d.credible_ratio, d.remove_markers & 0xff,
+                                EXPORT_FORMAT_PLY)
                 fused = os.path.join(proj, sid, "result", "Fused.ply")
                 before = os.path.getmtime(fused) if os.path.exists(fused) else None
                 fin, st = threading.Event(), {}
@@ -299,11 +320,11 @@ def _run(proj, res_path, sids):
                 status = status or st["status"]
                 if status != OB_SCAN_SUCCESS:
                     errs = _log_errors(log_dir, offset)
-                    raise LibraryError(f"fusion returned {status & 0xffffffff:#x}" + (f": {errs[-1]}" if errs else ""))
+                    raise LibraryError(f"fusion returned {status & 0xffffffff:#x}" + (f": {errs[0]}" if errs else ""))
                 if not os.path.exists(fused) or os.path.getmtime(fused) == before:
                     raise LibraryError("the library reported success but wrote no Fused.ply")
                 res[sid] = {"fused": fused, "voxel": round(opt.voxel_size, 6), "default_voxel": round(d.voxel_size, 6),
-                            "seconds": round(time.time() - t, 1)}
+                            "wanted_voxel": round(wanted, 6), "seconds": round(time.time() - t, 1)}
                 if current.get("changed"):
                     res[sid]["library_changed_voxel"] = True
             except LibraryError as e:
