@@ -1,5 +1,5 @@
 //! FPFH features + RANSAC: global registration for scans with no usable initial pose.
-use crate::geom::{apply, kabsch};
+use crate::geom::{apply, kabsch, PoseGap};
 use crate::grid::{d2, Grid};
 use crate::io::{dot, Cloud, Mat4};
 use rayon::prelude::*;
@@ -139,9 +139,9 @@ impl Rng {
     }
 }
 
-/// Feature matching (mutual nearest) + RANSAC over correspondences.
-/// Returns (transform src->tgt, inlier count, correspondence count).
-pub fn global(src: &Cloud, tgt: &Cloud, fs: &[[f32; NB]], ft: &[[f32; NB]], inlier: f32, iters: usize) -> (Mat4, usize, usize) {
+/// Feature matching: mutual nearest neighbours by brute force, one-way when fewer than 30
+/// are mutual. Returns (src index, tgt index) pairs.
+pub fn matches(fs: &[[f32; NB]], ft: &[[f32; NB]]) -> Vec<(u32, u32)> {
     let s2t: Vec<u32> = fs
         .par_iter()
         .map(|a| {
@@ -178,15 +178,51 @@ pub fn global(src: &Cloud, tgt: &Cloud, fs: &[[f32; NB]], ft: &[[f32; NB]], inli
         // mutual filter too strict on low overlap: fall back to one-way
         corr = s2t.iter().enumerate().map(|(i, j)| (i as u32, *j)).collect();
     }
+    corr
+}
+
+/// A RANSAC pose (src -> tgt) and how many correspondences it brings within the inlier distance.
+#[derive(Clone)]
+pub struct Cand {
+    pub t: Mat4,
+    pub inliers: usize,
+}
+
+/// Adds `c` to a list of at most `k` poses, sorted by inliers (descending) and pairwise more
+/// than `sep` mm apart by `gap`: a pose within `sep` of one with at least as many inliers is
+/// dropped, poses it beats within `sep` are replaced.
+fn offer(list: &mut Vec<Cand>, c: Cand, k: usize, gap: &PoseGap, sep: f64) {
+    if list.len() == k && c.inliers <= list[k - 1].inliers {
+        return;
+    }
+    if list.iter().any(|x| x.inliers >= c.inliers && gap.rms(&x.t, &c.t) <= sep) {
+        return;
+    }
+    list.retain(|x| gap.rms(&x.t, &c.t) > sep);
+    let at = list.iter().position(|x| x.inliers < c.inliers).unwrap_or(list.len());
+    list.insert(at, c);
+    list.truncate(k);
+}
+
+/// Iterations run in this many chunks, each with its own fixed seed, so the result does not
+/// depend on the number of threads.
+const CHUNKS: usize = 64;
+
+/// RANSAC over correspondences: the `top` best poses by inlier count that are more than `sep` mm
+/// apart (RMS over the source cloud, see `PoseGap`), each refitted on its inliers.
+pub fn ransac(src: &Cloud, tgt: &Cloud, corr: &[(u32, u32)], inlier: f32, iters: usize, top: usize, gap: &PoseGap, sep: f64) -> Vec<Cand> {
     let ncorr = corr.len();
+    if ncorr < 3 {
+        return vec![];
+    }
     let i2 = inlier * inlier;
-    let nthreads = rayon::current_num_threads();
-    let per = iters / nthreads + 1;
-    let best = (0..nthreads)
+    let per = iters.div_ceil(CHUNKS);
+    let count = |t: &Mat4| corr.iter().filter(|&&(i, j)| d2(&apply(t, src.p[i as usize]), &tgt.p[j as usize]) < i2).count();
+    let lists: Vec<Vec<Cand>> = (0..CHUNKS)
         .into_par_iter()
-        .map(|th| {
-            let mut rng = Rng(0x9E3779B97F4A7C15 ^ (th as u64 + 1) * 0x2545F4914F6CDD1D);
-            let mut best = (crate::io::identity(), 0usize);
+        .map(|ch| {
+            let mut rng = Rng(0x9E3779B97F4A7C15 ^ (ch as u64 + 1) * 0x2545F4914F6CDD1D);
+            let mut list: Vec<Cand> = Vec::with_capacity(top + 1);
             for _ in 0..per {
                 let s = [rng.below(ncorr), rng.below(ncorr), rng.below(ncorr)];
                 let a: Vec<[f32; 3]> = s.iter().map(|&k| src.p[corr[k].0 as usize]).collect();
@@ -204,30 +240,27 @@ pub fn global(src: &Cloud, tgt: &Cloud, fs: &[[f32; NB]], ft: &[[f32; NB]], inli
                     continue;
                 }
                 let t = kabsch(&a, &b, None);
-                let mut n = 0;
-                for &(i, j) in &corr {
-                    if d2(&apply(&t, src.p[i as usize]), &tgt.p[j as usize]) < i2 {
-                        n += 1;
-                    }
-                }
-                if n > best.1 {
-                    best = (t, n);
+                let n = count(&t);
+                if n > 0 {
+                    offer(&mut list, Cand { t, inliers: n }, top, gap, sep);
                 }
             }
-            best
+            list
         })
-        .reduce(|| (crate::io::identity(), 0), |a, b| if a.1 >= b.1 { a } else { b });
-    // refit on inliers
-    let t = best.0;
-    let inl: Vec<(u32, u32)> = corr
-        .iter()
-        .copied()
-        .filter(|&(i, j)| d2(&apply(&t, src.p[i as usize]), &tgt.p[j as usize]) < i2)
         .collect();
-    if inl.len() >= 3 {
-        let a: Vec<[f32; 3]> = inl.iter().map(|x| src.p[x.0 as usize]).collect();
-        let b: Vec<[f32; 3]> = inl.iter().map(|x| tgt.p[x.1 as usize]).collect();
-        return (kabsch(&a, &b, None), inl.len(), ncorr);
+    let mut best: Vec<Cand> = Vec::with_capacity(top + 1);
+    for c in lists.into_iter().flatten() {
+        offer(&mut best, c, top, gap, sep);
     }
-    (t, best.1, ncorr)
+    // refit each on its inliers
+    for c in best.iter_mut() {
+        let inl: Vec<(u32, u32)> = corr.iter().copied().filter(|&(i, j)| d2(&apply(&c.t, src.p[i as usize]), &tgt.p[j as usize]) < i2).collect();
+        if inl.len() >= 3 {
+            let a: Vec<[f32; 3]> = inl.iter().map(|x| src.p[x.0 as usize]).collect();
+            let b: Vec<[f32; 3]> = inl.iter().map(|x| tgt.p[x.1 as usize]).collect();
+            let t = kabsch(&a, &b, None);
+            *c = Cand { inliers: count(&t), t };
+        }
+    }
+    best
 }

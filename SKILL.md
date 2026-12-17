@@ -61,7 +61,7 @@ python <skill>/scripts/crealityscan.py export "My scan" OUT # OUT/<project>_s<i>
    - Passes from one scanner project usually share a coordinate system to a few mm
      (check: equal bboxes). Then ICP from identity is enough. Passes with
      unrelated frames (separate projects, the part flipped and re-zeroed):
-     add `--global 1` (FPFH features + RANSAC, then ICP).
+     add `--global 1` (FPFH features + RANSAC, candidate poses refined by ICP; below).
    - **Two sides of a part (flipped between passes) overlap little — often 8–15 %.**
      ICP is then weakly constrained and drifts (0.77 mm in one round on a snap-fit case
      half), worse if a loose part moved between passes. If the scanner aligned the
@@ -73,25 +73,107 @@ python <skill>/scripts/crealityscan.py export "My scan" OUT # OUT/<project>_s<i>
      front half of a snap-fit case it gave 11–13 % overlap and p50 0.065 mm, while FPFH+RANSAC
      gave 70–74 % overlap and p50 0.024 mm. Low overlap after plain ICP is the
      tell; try `--global 1` before `--keep 1`.
+   - **How `--global 1` picks a pose.** It starts coarse: a voxel that leaves about 3000
+     points in the larger scan, FPFH features, RANSAC. The 5 best RANSAC poses that lie at
+     least 10 voxels apart (RMS over the scan) are each refined with the same multiscale
+     ICP as the rest of `align`, on the full 0.25 mm clouds. After each coarse ICP stage a
+     pose drops out when it reaches a pose another one reached after the same stage and
+     went on from (followed once, not twice), when its fitness is under 0.3 of the best
+     one, or when its rmse is over 2.5× the best. Levels only add poses: the winner is the lowest final rmse among all poses
+     refined so far, at any level. A level is unresolved when RANSAC found no pose, when
+     under 22 % of the winner's points found a surface, or when a different pose comes
+     within 1.2× of its rmse — a cylinder end for end, a square box turned 90°. Then the
+     next level doubles the points, down to `--voxel` (default 1 mm). An unresolved level
+     that found no pose the earlier levels had not (all its poses within 1 mm of ones
+     already refined) ends the search too: more points would not change the choice. The
+     result is the same for any thread count. The log of a rounded square box:
+
+         global probe: 657 pts at 4 mm, ICP pyramid 0.1s
+         global level 1: voxel 1.87 mm, 2813 / 2787 pts, 385 correspondences, 5 poses, ransac 0.1s, icp 1.4s
+           pose 0: 18 inliers -> fitness 0.392 rmse 0.2265 mm (36 it)  <- pick
+           pose 1: 13 inliers -> fitness 0.406 rmse 0.2454 mm (40 it), 57.69 mm from pick
+           ...
+           pose 4: 8 inliers -> fitness 0.038 rmse 1.9615 mm (2 it), stopped at voxel 2.00, 88.06 mm from pick
+           pick so far: level 1 pose 0 fitness 0.392 rmse 0.2265 mm, runner-up level 1 pose 1 rmse 0.2454 mm, 57.69 mm away
+           unresolved (runner-up within 1.2x of its rmse) -> next level
+         global level 2: voxel 1.32 mm, 5473 / 5406 pts, 744 correspondences, 5 poses, ransac 0.1s, icp 0.3s
+           pose 0: 17 inliers -> fitness 0.392 rmse 0.2265 mm (36 it), same as level 1 pose 0, 44.91 mm from pick
+           pose 1: 13 inliers -> fitness 0.888 rmse 1.5634 mm (40 it), stopped at voxel 2.00, 43.43 mm from pick
+           pose 2: 15 inliers -> fitness 0.316 rmse 0.0425 mm (40 it)  <- pick
+           ...
+           pick so far: level 2 pose 2 fitness 0.316 rmse 0.0425 mm, runner-up level 1 pose 0 rmse 0.2265 mm, 44.91 mm away
+         global: level 2, voxel 1.32 mm, 5473 / 5406 pts, pick level 2 pose 2 fitness 0.316 rmse 0.0425 mm, 15 inliers of 744 correspondences, 2.0s
+
+     `stopped at voxel` — dropped after that ICP stage, its numbers are from there;
+     `same as level L pose P` — reached a pose already refined, not refined again;
+     `pick so far` — the winner over all levels up to this one;
+     `unresolved (...) -> next level` — the level did not decide; `... -> stop` — it did
+     not decide and found nothing new, so the search ends there. Level 1 here picked a
+     wrong turn of the box, but another turn came within 1.2× of its rmse; level 2 found
+     the right one at a fifth of that rmse.
+   - **`WARNING <scan>:` lines** open `report.txt` (and appear in the log). *Ambiguous
+     down to voxel 1.00 mm* or *ambiguous at voxel N mm, which found no pose the coarser
+     levels had not*: two different poses fit about equally; the lower rmse is
+     used — look at the merge coloured by scan and decide on a chiral feature, as for a
+     near-symmetric part above. *Only N % of its points found a surface on the
+     reference* (under 22 %): the scan probably shows a different object or shares no
+     surface with the reference, and its place in `merged.ply` is not to be trusted. When
+     several scans get it, the reference may be the odd one out: try another `--ref` or
+     align a subset of the scans. Correctly registered Creality Scan sessions reached
+     26–96 %, and two sides of a flipped part (8–15 % overlap, above) fall under the line
+     too: check such a scan with sections against the others before dropping it. The
+     line does not catch a small scan of another object laid onto a large reference with
+     a table or clutter in it: such a scan finds 20–45 % somewhere on it.
    - It registers every pass to `--ref` (default the first), then refines each pass
      against the UNION of all others for `--rounds` rounds, so the error is spread
      instead of piled on the pair that overlaps least.
    - Writes `T{i}.txt` (4×4, row-major, pass → ref frame), `aligned{i}.ply` (0.25 mm,
-     tag = pass), `merged.ply` (all raw points voxel-averaged at `--merge`, default
-     0.1 mm, tag = pass), `report.txt`.
-3. **Prove the registration before using it.** Read `report.txt`: pairwise
-   point-to-plane distance on the overlap, p50/p90. Then cut sections coloured by
-   pass (`pcv.section_png(..., tag=T)`) across thin walls and corners. One line per
-   surface = good; two parallel lines of different colours = a pass is off, and its
-   offset is readable straight off the grid. Do this at 2–3 places, not one.
-4. **Datum frame from planes.** `pcl planes merged.ply --json planes.json --out labels.ply`
+     tag = pass), `merged.ply` (the raw points without the covered edge bands (below),
+     voxel-averaged at `--merge`, default 0.1 mm, tag = pass), `sheet.png` (one row per
+     pass, alone in the ref frame, and a last row with the merge coloured by pass, from
+     four views), `report.txt`.
+   - **The merge leaves out each pass's edge band where another pass covers it.** A pass's
+     last ~0.5 mm along its open edge sits off the surface: on Creality Scan sessions the
+     p90 distance to the other pass peaks 0.1–0.3 mm from the edge at 4–6× its level
+     inside and is down to 1.3–2× by 0.5–0.6 mm; averaged in, it leaves a step along the
+     seam. A point within 0.5 mm of its pass's edge is dropped where another pass, at
+     least as dense there, lies within 0.2 mm of it, facing the same way, farther from its
+     own edge; the log counts the drops per pass.
+   - Open `sheet.png` and look at it yourself before trusting the merge. `report.txt`
+     cannot see a scan placed end for end on a symmetric part: on a cylinder the wrong
+     pose scored p50 0.09 mm and more overlap than the right one. A rigid feature of the
+     part must sit at the same place in every row; what was moved between passes — a
+     marker anchor set on another face, a cable lying loose — sits differently by
+     design and says nothing about the registration.
+3. **Datum frame from planes.** `pcl planes merged.ply --json planes.json --out labels.ply`
    lists every plane patch: normal, offset, rms, centroid, in-plane extent.
    `pcv.plane_families` groups them; three families near 90° = a box-like part.
    `pcv.frame_from_axes(x, z, origin)` gives a right-handed world→part 4×4 (it
-   refuses a mirror). Origin on fitted faces — the mid-plane between two opposite
-   outer faces, a datum face — never on the bounding box. `pcl down merged.ply
-   part.ply --voxel 0 --sor 0 --T frame.txt` applies it. Re-run `planes` in the
-   part frame: now normals read as ±X/±Y/±Z and offsets ARE the dimensions.
+   refuses a mirror); write it with `np.savetxt("frame.txt", M)`. Origin on fitted
+   faces — the mid-plane between two opposite outer faces, a datum face — never on the
+   bounding box. `pcl down merged.ply part.ply --voxel 0 --sor 0 --T frame.txt`
+   applies it.
+   - **Crop the part.** Whatever stands on the part or hangs off it and is not the
+     part — a marker anchor, a loose cable — is still in `part.ply`, and its faces end
+     up among the planes and stretch every picture's colour range. In the part frame
+     keep the box of the outer faces plus a margin (a numpy mask on `part.ply`), and add
+     back by hand a named feature that sticks out of it (a cable gland). An anchor moved
+     between passes shows up twice, on two faces: that is the anchor, not the
+     registration. Re-run `planes` on the cropped cloud: normals read as ±X/±Y/±Z and
+     offsets are the dimensions of walls square to the frame.
+   - **A wall with draft is two planes.** A moulded case's side wall comes out as two
+     patches tilted a few degrees either way (±2.7–3.2° on one case) that meet at the
+     parting line; `plane_families` (8° tolerance) merges them, and
+     the mid-offset of such a family is no real dimension (one case: 74.23 mm from the
+     family, 75.00 at the parting line, 73.55 at the faces). Read such a dimension off
+     sections at named heights and give the height with it.
+4. **Prove the registration before using it.** Read `report.txt`: pairwise
+   point-to-plane distance on the overlap, p50/p90. Then cut sections coloured by
+   pass (`pcv.section_png(..., tag=T)`) across thin walls and corners, in the part
+   frame: in the reference pass's frame an axis-aligned section crosses the part
+   obliquely. One line per surface = good; two parallel lines of different colours = a
+   pass is off, and its offset is readable straight off the grid. Do this at 2–3
+   places, not one.
 5. **Measure.** Pictures to find, numbers from fits:
    - `pcv.render(..., values=P[:,2])` — depth-coloured orthographic views
      (`view=(270, 90)` from +Z, `(270, -90)` from −Z, `(270, 0)` from −Y, `(0, 0)` from +X).
@@ -101,9 +183,10 @@ python <skill>/scripts/crealityscan.py export "My scan" OUT # OUT/<project>_s<i>
    - Heights / positions along a feature: percentile of the coordinate in small
      windows swept along it (p99.5 for a top, p0.5 for a bottom) — a sweep, never
      one window. Planes: `planes_f.json` offsets, with rms as the face's noise.
-6. **Hand the hub a mesh.** `pcl mesh scan.stl 1.stl:T0.txt 2.stl:T1.txt ... --T frame.txt --voxel 0.3`
-   transforms the passes' meshes into the part frame and decimates by vertex
-   clustering — the `ref/scan.stl` that hammerola's `checklib.deviation` needs.
+6. **Hand the hub a mesh.** `pcl mesh scan.stl s0.ply:T0.txt s1.ply:T1.txt --T frame.txt --voxel 0.3`
+   takes the sessions as exported (STL or PLY meshes; a PLY needs its face list),
+   transforms them into the part frame and decimates by vertex clustering — the
+   `ref/scan.stl` that hammerola's `checklib.deviation` needs.
    Keep it under ~50 MB (`--voxel 0.4–0.5`, or only the cleanest passes).
    Offline, `pcl dist cloud.ply model_points.ply --out dev.ply` gives signed
    point-to-plane deviation per point (tag = µm) without any mesh.
@@ -192,6 +275,7 @@ wins and the line says why.
 ```
 work/align/T*.txt, report.txt   registration, per pass
 work/align/merged.ply           all passes, 0.1 mm, tag = pass
+work/align/sheet.png            each pass and the merge, four views: look before trusting it
 work/T_frame.txt                world -> part frame (det +1), from planes listed in measurements.md
 work/part.ply                   merged cloud in the part frame
 work/planes_f.json              planes in the part frame: the dimension list
