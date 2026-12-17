@@ -17,6 +17,7 @@ the session's frames and keeps the edges (see the Creality Scan section).
 <skill>/scripts/pcv.py                 Python: read PLY, render, sections, frames, annotate
 <skill>/scripts/crealityscan.py        Python: session clouds out of Creality Scan project folders
 <skill>/scripts/crealityfuse.py        Python: Creality Scan's own Fusion on a clone of a project (macOS)
+<skill>/scripts/clean.py              Python: remove the turntable, table and background from a session cloud
 ```
 
 Build once (Rust ≥ 1.85; setup on a new machine: INSTALL.md): `cargo build --release` in `<skill>/pcl`. Run `pcl` with no
@@ -45,23 +46,44 @@ python <skill>/scripts/crealityscan.py export "My scan" OUT # OUT/<project>_s<i>
   macOS with Creality Scan installed: `crealityfuse.py` runs the app's scan library on an
   APFS clone of the project (the owner's folder is only read), super detail on, the
   library's default voxel capped at 0.06 mm but not below the finest voxel the library
-  allows for the scan as it is: 0.09–0.1 mm while a whole turntable and background are
-  left in, 0.04–0.05 mm for the same sessions after deleting them in the app. Fusion
+  allows for the scan after cleaning: 0.09–0.1 mm while a whole turntable and background are
+  left in, 0.04–0.05 mm for the same sessions after deleting them in the app. So before
+  fusing, export removes the turntable or table and the background from every session it
+  fuses itself (`clean.py`, through the library, on the clone): the owner does not clean
+  in the app. It finds the plane the object stands on and drops everything below it, a
+  ~0.6 mm strip above it where the object touches it (the object's own bottom at the
+  contact goes with the strip), and every piece not attached to the object; a marker
+  anchor touching the object stays. A cloud with no support plane loses nothing. Fusion
   takes 0.5–5 min per session on an M4 laptop (262 s for 5 100 frames), so give export
   minutes when several sessions need it. index.txt says it was fused here and at what
-  voxel; when the scan's minimum held the voxel above 0.06 mm, the line asks for the
-  turntable and background to be deleted in the app: relay it to the owner. Elsewhere,
-  or when fusion fails,
-  export copies the raw `result/model.ply` (x y z intensity nx ny nz, ~0.07–0.14 mm
-  spacing) and prints a line asking for Fusion on that session in the app: relay it to
-  the owner. `pcl` and `pcv` read either file as is. Fusion rebuilds the session
+  voxel, and what the cleaning removed; `<project>_s<i>_clean.png` shows the cloud before
+  (grey below the plane, red the strip, orange the pieces dropped) and after: look at it.
+  When the detector cannot tell which plane the object stands on, export fuses nothing,
+  exits with code 2 and index.txt has a REFUSED line with the reason for each such session
+  and `<project>_s<i>_planes.png`, the candidate planes with their ids: open the picture,
+  take the id of the plane directly under the object (the turntable disc, not the table
+  under it), or `none` if the session has no table, and run export again with
+  `--plane s<i>=<id>` (or `=none`) for every refused session. Accepted sessions are fused
+  in that second run.
+  The detector cuts only by a plane that has almost nothing under it and reaches well
+  beyond what stands on it; a base or ledge of the part that looks like a table from above
+  leads to a refusal, and the answer is then the table's id, never the part's. A turntable
+  almost entirely covered by a large part may be left in ("cleaning: nothing to remove").
+  When `_clean.png` shows a wrong cut or the table left in, clean that session in the app
+  by hand AND press Fusion there, then export again: export copies app-fused sessions as
+  they are, while a session the app has not fused is cleaned again by the detector. When the scan's minimum still held the voxel
+  above 0.06 mm after the cleaning, the line says so: relay it to the owner. Where fusion is unavailable or fails, export copies the raw
+  `result/model.ply` (x y z intensity nx ny nz, ~0.07–0.14 mm spacing) cleaned the same
+  way and prints a line asking for Fusion on that session in the app: relay it to the
+  owner. `pcl` and `pcv` read either file as is. Fusion rebuilds the session
   from all of its frames: 7.9 M points against 0.36 M in model.ply for one session of a
-  90 mm part. The turntable, table and clutter around the part are gone only where they
-  were deleted in the app, and a deletion made on the fused mesh reaches Fused.ply alone;
-  left in, they can be larger than the part and outweigh it in registration. Pieces
-  missing from model.ply can come back in Fused.ply: in one project up to 3.6 % of a
-  session's vertices, fragments up to 30 mm across and 20 mm off the raw surface. The
-  export sheet shows them.
+  90 mm part. In a Fused.ply the app made, the turntable, table and clutter around the
+  part are gone only where they were deleted in the app, and a deletion made on the fused
+  mesh reaches Fused.ply alone; export copies those as they are. Export cleans each session
+  it fuses itself and the raw model.ply it falls back to; left in, they can be larger than
+  the part and outweigh it in registration. Pieces missing from model.ply can come back
+  in Fused.ply: in one project up to 3.6 % of a session's vertices, fragments up to 30 mm
+  across and 20 mm off the raw surface. The export sheet shows them.
   On that 90 mm cylinder Fused.ply was as flat and as sharp as model.ply (end face rms
   0.029 vs 0.031 mm, rim at full radius 0.1 mm below the face in both) with fewer
   outliers. `--fused` also copies the app's merged `Mesh.ply`.
