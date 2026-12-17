@@ -4,6 +4,7 @@ mod geom;
 mod grid;
 mod io;
 mod planes;
+mod trim;
 
 use anyhow::{bail, Result};
 use geom::*;
@@ -22,7 +23,8 @@ const HELP: &str = "pcl <command> [args] [--flag value]
                                        register SRC onto TGT (FPFH+RANSAC, then multiscale ICP)
   align  OUTDIR FILE... [--global 0] [--keep 0] [--fine 0.25] [--rounds 3] [--merge 0.1] [--ref 0]
                                        register N scans of one object into the frame of scan REF,
-                                       refine each against the union of the others, merge
+                                       refine each against the union of the others, merge without
+                                       each scan's edge band where another covers it
   dist   A B [--max 2] [--out A_dev.ply]
                                        A->B signed point-to-plane distance stats, deviation as tag (um)
   mesh   OUT.stl FILE.stl[:T.txt]... [--voxel 0.25] [--T frame.txt]
@@ -571,23 +573,23 @@ fn align(a: &Args) -> Result<()> {
     }
     print!("{rep}");
     std::fs::write(format!("{out}/report.txt"), &rep)?;
-    // 4) transforms, aligned clouds, merged cloud (tag = scan index)
+    // 4) transforms, aligned clouds, merged cloud (tag = scan index) of the raw scans, each
+    //    without the edge band another scan covers
     let mv = a.f("merge", 0.1);
-    let mut merged = Cloud::default();
-    for i in 0..files.len() {
+    let mut placed = vec![];
+    for (i, mut r) in raw.into_iter().enumerate() {
         std::fs::write(format!("{out}/T{i}.txt"), mat_str(&ts[i]))?;
         let mut c = al[i].clone();
         c.tag = vec![i as i32; c.len()];
         write_ply(&format!("{out}/aligned{i}.ply"), &c)?;
-        let mut r = raw[i].clone();
         transform(&mut r, &ts[i]);
-        r.tag = vec![i as i32; r.len()];
-        merged.append(&r);
+        placed.push(r);
     }
-    let mut m = voxel_down(&merged, mv);
-    let n0 = m.len();
-    m = sor(&m, 12, 2.5, mv * 10.0);
-    eprintln!("  merged: {} raw -> {} at {mv} mm, sor removed {}", merged.len(), m.len(), n0 - m.len());
+    let (m, dropped, nraw, outliers) = trim::merge(&placed, mv);
+    for (i, d) in dropped.iter().enumerate() {
+        eprintln!("  {}: {d} of {} points within {} mm of its edge dropped where another scan covers them", files[i], placed[i].len(), trim::BAND);
+    }
+    eprintln!("  merged: {nraw} raw -> {} at {mv} mm, sor removed {outliers}", m.len());
     write_ply(&format!("{out}/merged.ply"), &m)?;
     println!("wrote {out}/T*.txt, aligned*.ply, merged.ply ({} pts), report.txt", m.len());
     Ok(())

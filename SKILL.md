@@ -128,8 +128,15 @@ python <skill>/scripts/crealityscan.py export "My scan" OUT # OUT/<project>_s<i>
      against the UNION of all others for `--rounds` rounds, so the error is spread
      instead of piled on the pair that overlaps least.
    - Writes `T{i}.txt` (4×4, row-major, pass → ref frame), `aligned{i}.ply` (0.25 mm,
-     tag = pass), `merged.ply` (all raw points voxel-averaged at `--merge`, default
-     0.1 mm, tag = pass), `report.txt`.
+     tag = pass), `merged.ply` (the raw points without the covered edge bands (below),
+     voxel-averaged at `--merge`, default 0.1 mm, tag = pass), `report.txt`.
+   - **The merge leaves out each pass's edge band where another pass covers it.** A pass's
+     last ~0.5 mm along its open edge sits off the surface: on Creality Scan sessions the
+     p90 distance to the other pass peaks 0.1–0.3 mm from the edge at 4–6× its level
+     inside and is down to 1.3–2× by 0.5–0.6 mm; averaged in, it leaves a step along the
+     seam. A point within 0.5 mm of its pass's edge is dropped where another pass, at
+     least as dense there, lies within 0.2 mm of it, facing the same way, farther from its
+     own edge; the log counts the drops per pass.
 3. **Prove the registration before using it.** Read `report.txt`: pairwise
    point-to-plane distance on the overlap, p50/p90. Then cut sections coloured by
    pass (`pcv.section_png(..., tag=T)`) across thin walls and corners. One line per
