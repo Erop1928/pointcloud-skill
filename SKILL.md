@@ -141,21 +141,39 @@ python <skill>/scripts/crealityscan.py export "My scan" OUT # OUT/<project>_s<i>
      own edge; the log counts the drops per pass.
    - Open `sheet.png` and look at it yourself before trusting the merge. `report.txt`
      cannot see a scan placed end for end on a symmetric part: on a cylinder the wrong
-     pose scored p50 0.09 mm and more overlap than the right one. The same feature must
-     sit at the same place in every row.
-3. **Prove the registration before using it.** Read `report.txt`: pairwise
-   point-to-plane distance on the overlap, p50/p90. Then cut sections coloured by
-   pass (`pcv.section_png(..., tag=T)`) across thin walls and corners. One line per
-   surface = good; two parallel lines of different colours = a pass is off, and its
-   offset is readable straight off the grid. Do this at 2–3 places, not one.
-4. **Datum frame from planes.** `pcl planes merged.ply --json planes.json --out labels.ply`
+     pose scored p50 0.09 mm and more overlap than the right one. A rigid feature of the
+     part must sit at the same place in every row; what was moved between passes — a
+     marker anchor set on another face, a cable lying loose — sits differently by
+     design and says nothing about the registration.
+3. **Datum frame from planes.** `pcl planes merged.ply --json planes.json --out labels.ply`
    lists every plane patch: normal, offset, rms, centroid, in-plane extent.
    `pcv.plane_families` groups them; three families near 90° = a box-like part.
    `pcv.frame_from_axes(x, z, origin)` gives a right-handed world→part 4×4 (it
-   refuses a mirror). Origin on fitted faces — the mid-plane between two opposite
-   outer faces, a datum face — never on the bounding box. `pcl down merged.ply
-   part.ply --voxel 0 --sor 0 --T frame.txt` applies it. Re-run `planes` in the
-   part frame: now normals read as ±X/±Y/±Z and offsets ARE the dimensions.
+   refuses a mirror); write it with `np.savetxt("frame.txt", M)`. Origin on fitted
+   faces — the mid-plane between two opposite outer faces, a datum face — never on the
+   bounding box. `pcl down merged.ply part.ply --voxel 0 --sor 0 --T frame.txt`
+   applies it.
+   - **Crop the part.** Whatever stands on the part or hangs off it and is not the
+     part — a marker anchor, a loose cable — is still in `part.ply`, and its faces end
+     up among the planes and stretch every picture's colour range. In the part frame
+     keep the box of the outer faces plus a margin (a numpy mask on `part.ply`), and add
+     back by hand a named feature that sticks out of it (a cable gland). An anchor moved
+     between passes shows up twice, on two faces: that is the anchor, not the
+     registration. Re-run `planes` on the cropped cloud: normals read as ±X/±Y/±Z and
+     offsets are the dimensions of walls square to the frame.
+   - **A wall with draft is two planes.** A moulded case's side wall comes out as two
+     patches tilted a few degrees either way (±2.7–3.2° on one case) that meet at the
+     parting line; `plane_families` (8° tolerance) merges them, and
+     the mid-offset of such a family is no real dimension (one case: 74.23 mm from the
+     family, 75.00 at the parting line, 73.55 at the faces). Read such a dimension off
+     sections at named heights and give the height with it.
+4. **Prove the registration before using it.** Read `report.txt`: pairwise
+   point-to-plane distance on the overlap, p50/p90. Then cut sections coloured by
+   pass (`pcv.section_png(..., tag=T)`) across thin walls and corners, in the part
+   frame: in the reference pass's frame an axis-aligned section crosses the part
+   obliquely. One line per surface = good; two parallel lines of different colours = a
+   pass is off, and its offset is readable straight off the grid. Do this at 2–3
+   places, not one.
 5. **Measure.** Pictures to find, numbers from fits:
    - `pcv.render(..., values=P[:,2])` — depth-coloured orthographic views
      (`view=(270, 90)` from +Z, `(270, -90)` from −Z, `(270, 0)` from −Y, `(0, 0)` from +X).
