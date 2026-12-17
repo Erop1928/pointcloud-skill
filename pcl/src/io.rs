@@ -208,39 +208,93 @@ pub fn dot(a: [f32; 3], b: [f32; 3]) -> f32 {
 
 // ------------------------------------------------------------------- ply
 
-pub fn read_ply(b: &[u8]) -> Result<Cloud> {
+/// One PLY property: `ty` is the value type (the item type for a list), `count_ty` the list
+/// length type, `None` for a scalar.
+struct PlyProp {
+    ty: String,
+    name: String,
+    count_ty: Option<String>,
+}
+
+struct PlyElem {
+    name: String,
+    count: usize,
+    props: Vec<PlyProp>,
+}
+
+struct PlyHeader {
+    ascii: bool,
+    /// byte offset of the first data byte
+    end: usize,
+    elems: Vec<PlyElem>,
+}
+
+fn parse_ply_header(b: &[u8]) -> Result<PlyHeader> {
     let end = b.windows(11).position(|w| w == b"end_header\n").context("ply: no end_header")? + 11;
     let head = std::str::from_utf8(&b[..end])?;
     let mut fmt = "";
-    let mut nvert = 0usize;
-    let mut props: Vec<(String, String)> = vec![];
-    let mut in_vertex = false;
+    let mut elems: Vec<PlyElem> = vec![];
     for l in head.lines() {
         let t: Vec<&str> = l.split_whitespace().collect();
         match t.as_slice() {
             ["format", f, ..] => fmt = if *f == "ascii" { "ascii" } else if *f == "binary_little_endian" { "le" } else { "be" },
-            ["element", name, n] => {
-                in_vertex = *name == "vertex";
-                if in_vertex {
-                    nvert = n.parse()?;
+            ["element", name, n] => elems.push(PlyElem { name: name.to_string(), count: n.parse()?, props: vec![] }),
+            ["property", "list", cnt, ty, name] => {
+                if let Some(e) = elems.last_mut() {
+                    e.props.push(PlyProp { ty: ty.to_string(), name: name.to_string(), count_ty: Some(cnt.to_string()) });
                 }
             }
-            ["property", "list", ..] => {}
-            ["property", ty, name] if in_vertex => props.push((ty.to_string(), name.to_string())),
+            ["property", ty, name] => {
+                if let Some(e) = elems.last_mut() {
+                    e.props.push(PlyProp { ty: ty.to_string(), name: name.to_string(), count_ty: None });
+                }
+            }
             _ => {}
         }
     }
     if fmt == "be" {
         bail!("big-endian PLY not supported");
     }
-    let size = |t: &str| match t {
+    Ok(PlyHeader { ascii: fmt == "ascii", end, elems })
+}
+
+fn ply_size(t: &str) -> usize {
+    match t {
         "char" | "uchar" | "int8" | "uint8" => 1,
         "short" | "ushort" | "int16" | "uint16" => 2,
-        "int" | "uint" | "float" | "int32" | "uint32" | "float32" => 4,
         "double" | "float64" => 8,
         _ => 4,
-    };
-    let pos = |n: &str| props.iter().position(|p| p.1 == n);
+    }
+}
+
+/// Little-endian value of type `ty` at the start of `b`.
+fn ply_num(b: &[u8], ty: &str) -> f64 {
+    match ty {
+        "float" | "float32" => f32::from_le_bytes(b[..4].try_into().unwrap()) as f64,
+        "double" | "float64" => f64::from_le_bytes(b[..8].try_into().unwrap()),
+        "int" | "int32" => i32::from_le_bytes(b[..4].try_into().unwrap()) as f64,
+        "uint" | "uint32" => u32::from_le_bytes(b[..4].try_into().unwrap()) as f64,
+        "short" | "int16" => i16::from_le_bytes(b[..2].try_into().unwrap()) as f64,
+        "ushort" | "uint16" => u16::from_le_bytes(b[..2].try_into().unwrap()) as f64,
+        "char" | "int8" => b[0] as i8 as f64,
+        _ => b[0] as f64,
+    }
+}
+
+/// The vertex element: it must come first and hold scalar properties only.
+fn ply_vertex_elem(h: &PlyHeader) -> Result<&PlyElem> {
+    let v = h.elems.first().filter(|e| e.name == "vertex").context("ply: first element is not vertex")?;
+    if v.props.iter().any(|p| p.count_ty.is_some()) {
+        bail!("ply: list property in vertex element");
+    }
+    Ok(v)
+}
+
+pub fn read_ply(b: &[u8]) -> Result<Cloud> {
+    let h = parse_ply_header(b)?;
+    let vert = ply_vertex_elem(&h)?;
+    let (end, nvert, props) = (h.end, vert.count, &vert.props);
+    let pos = |n: &str| props.iter().position(|p| p.name == n);
     let (ix, iy, iz) = (pos("x").context("x")?, pos("y").context("y")?, pos("z").context("z")?);
     let inrm = match (pos("nx"), pos("ny"), pos("nz")) {
         (Some(a), Some(b), Some(c)) => Some((a, b, c)),
@@ -248,7 +302,7 @@ pub fn read_ply(b: &[u8]) -> Result<Cloud> {
     };
     let itag = pos("tag").or(pos("label")).or(pos("scalar_tag"));
     let mut c = Cloud::default();
-    if fmt == "ascii" {
+    if h.ascii {
         let s = std::str::from_utf8(&b[end..])?;
         for l in s.lines().take(nvert) {
             let v: Vec<f64> = l.split_whitespace().map(|x| x.parse().unwrap_or(0.0)).collect();
@@ -264,23 +318,11 @@ pub fn read_ply(b: &[u8]) -> Result<Cloud> {
     }
     let offs: Vec<usize> = props.iter().scan(0, |s, p| {
         let o = *s;
-        *s += size(&p.0);
+        *s += ply_size(&p.ty);
         Some(o)
     }).collect();
-    let stride: usize = props.iter().map(|p| size(&p.0)).sum();
-    let get = |row: &[u8], k: usize| -> f64 {
-        let o = offs[k];
-        match props[k].0.as_str() {
-            "float" | "float32" => f32::from_le_bytes(row[o..o + 4].try_into().unwrap()) as f64,
-            "double" | "float64" => f64::from_le_bytes(row[o..o + 8].try_into().unwrap()),
-            "int" | "int32" => i32::from_le_bytes(row[o..o + 4].try_into().unwrap()) as f64,
-            "uint" | "uint32" => u32::from_le_bytes(row[o..o + 4].try_into().unwrap()) as f64,
-            "short" | "int16" => i16::from_le_bytes(row[o..o + 2].try_into().unwrap()) as f64,
-            "ushort" | "uint16" => u16::from_le_bytes(row[o..o + 2].try_into().unwrap()) as f64,
-            "char" | "int8" => row[o] as i8 as f64,
-            _ => row[o] as f64,
-        }
-    };
+    let stride: usize = props.iter().map(|p| ply_size(&p.ty)).sum();
+    let get = |row: &[u8], k: usize| ply_num(&row[offs[k]..], &props[k].ty);
     let data = &b[end..end + nvert * stride];
     c.p = data.par_chunks_exact(stride).map(|r| [get(r, ix) as f32, get(r, iy) as f32, get(r, iz) as f32]).collect();
     if let Some((a, bb, cc)) = inrm {
@@ -290,6 +332,98 @@ pub fn read_ply(b: &[u8]) -> Result<Cloud> {
         c.tag = data.par_chunks_exact(stride).map(|r| get(r, t) as i32).collect();
     }
     Ok(c)
+}
+
+/// Faces of a PLY mesh: the `vertex_indices` / `vertex_index` list of the `face` element that
+/// follows the vertex element, each polygon fan-triangulated.
+fn read_ply_faces(b: &[u8], h: &PlyHeader) -> Result<Vec<[u32; 3]>> {
+    let vert = ply_vertex_elem(h)?;
+    let face = h.elems.get(1).filter(|e| e.name == "face").context("ply: no face element, mesh needs a mesh")?;
+    let ilist = face
+        .props
+        .iter()
+        .position(|p| p.count_ty.is_some() && (p.name == "vertex_indices" || p.name == "vertex_index"))
+        .context("ply: face element has no vertex_indices list")?;
+    let mut tris: Vec<[u32; 3]> = Vec::with_capacity(face.count);
+    let mut fan = |poly: &[u32]| {
+        for k in 1..poly.len().saturating_sub(1) {
+            tris.push([poly[0], poly[k], poly[k + 1]]);
+        }
+    };
+    if h.ascii {
+        let s = std::str::from_utf8(&b[h.end..])?;
+        let mut poly: Vec<u32> = vec![];
+        for l in s.lines().skip(vert.count).take(face.count) {
+            // a line holds the scalar properties and lists in header order
+            let mut it = l.split_whitespace();
+            for (k, p) in face.props.iter().enumerate() {
+                if p.count_ty.is_none() {
+                    it.next();
+                    continue;
+                }
+                let n: usize = it.next().context("ply: short face line")?.parse()?;
+                if k != ilist {
+                    // another list (texcoord floats, …): skip its items unparsed
+                    for _ in 0..n {
+                        it.next().context("ply: short face line")?;
+                    }
+                    continue;
+                }
+                poly.clear();
+                for _ in 0..n {
+                    poly.push(it.next().context("ply: short face line")?.parse()?);
+                }
+                fan(&poly);
+            }
+        }
+        return Ok(tris);
+    }
+    let mut o = h.end + vert.count * vert.props.iter().map(|p| ply_size(&p.ty)).sum::<usize>();
+    let mut poly: Vec<u32> = vec![];
+    for _ in 0..face.count {
+        for (k, p) in face.props.iter().enumerate() {
+            let Some(cty) = &p.count_ty else {
+                o += ply_size(&p.ty);
+                continue;
+            };
+            if o + ply_size(cty) > b.len() {
+                bail!("ply: truncated face data");
+            }
+            let n = ply_num(&b[o..], cty) as usize;
+            o += ply_size(cty);
+            let sz = ply_size(&p.ty);
+            if o + n * sz > b.len() {
+                bail!("ply: truncated face data");
+            }
+            if k == ilist {
+                poly.clear();
+                poly.extend((0..n).map(|j| ply_num(&b[o + j * sz..], &p.ty) as u32));
+                fan(&poly);
+            }
+            o += n * sz;
+        }
+    }
+    Ok(tris)
+}
+
+/// A mesh for `pcl mesh`: its vertices and triangles as indices into them. An STL is a triangle
+/// soup (three vertices per triangle); a PLY needs a face element.
+pub fn read_mesh(path: &str) -> Result<(Cloud, Vec<[u32; 3]>)> {
+    let lower = path.to_lowercase();
+    let file = std::fs::File::open(path).with_context(|| format!("open {path}"))?;
+    let mm = unsafe { memmap2::Mmap::map(&file)? };
+    let b: &[u8] = &mm;
+    if lower.ends_with(".stl") {
+        let c = read_stl(b)?;
+        let tris = (0..c.len() as u32 / 3).map(|i| [3 * i, 3 * i + 1, 3 * i + 2]).collect();
+        Ok((c, tris))
+    } else if lower.ends_with(".ply") {
+        let h = parse_ply_header(b)?;
+        let tris = read_ply_faces(b, &h)?;
+        Ok((read_ply(b)?, tris))
+    } else {
+        bail!("{path}: mesh needs an STL or PLY mesh")
+    }
 }
 
 /// Binary little-endian PLY: x y z [nx ny nz] [int tag]. CloudCompare, MeshLab and numpy read it.

@@ -183,9 +183,10 @@ python <skill>/scripts/crealityscan.py export "My scan" OUT # OUT/<project>_s<i>
    - Heights / positions along a feature: percentile of the coordinate in small
      windows swept along it (p99.5 for a top, p0.5 for a bottom) — a sweep, never
      one window. Planes: `planes_f.json` offsets, with rms as the face's noise.
-6. **Hand the hub a mesh.** `pcl mesh scan.stl 1.stl:T0.txt 2.stl:T1.txt ... --T frame.txt --voxel 0.3`
-   transforms the passes' meshes into the part frame and decimates by vertex
-   clustering — the `ref/scan.stl` that hammerola's `checklib.deviation` needs.
+6. **Hand the hub a mesh.** `pcl mesh scan.stl s0.ply:T0.txt s1.ply:T1.txt --T frame.txt --voxel 0.3`
+   takes the sessions as exported (STL or PLY meshes; a PLY needs its face list),
+   transforms them into the part frame and decimates by vertex clustering — the
+   `ref/scan.stl` that hammerola's `checklib.deviation` needs.
    Keep it under ~50 MB (`--voxel 0.4–0.5`, or only the cleanest passes).
    Offline, `pcl dist cloud.ply model_points.ply --out dev.ply` gives signed
    point-to-plane deviation per point (tag = µm) without any mesh.

@@ -7,7 +7,7 @@ mod planes;
 mod sheet;
 mod trim;
 
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use geom::*;
 use io::*;
 use rayon::prelude::*;
@@ -28,7 +28,7 @@ const HELP: &str = "pcl <command> [args] [--flag value]
                                        each scan's edge band where another covers it, sheet.png
   dist   A B [--max 2] [--out A_dev.ply]
                                        A->B signed point-to-plane distance stats, deviation as tag (um)
-  mesh   OUT.stl FILE.stl[:T.txt]... [--voxel 0.25] [--T frame.txt]
+  mesh   OUT.stl MESH.stl|.ply[:T.txt]... [--voxel 0.25] [--T frame.txt]
                                        transform scan meshes (each by its own T, then all by --T), merge,
                                        decimate by vertex clustering -> one binary STL for deviation maps
   planes IN [--voxel 0.3] [--eps 0.2] [--angle 12] [--min 400] [--max 60] [--out labels.ply] [--json planes.json]
@@ -610,7 +610,9 @@ fn mesh(a: &Args) -> Result<()> {
             Some(k) if k > 1 => (&spec[..k], Some(&spec[k + 1..])),
             _ => (spec.as_str(), None),
         };
-        let mut c = load(f)?;
+        let t0 = Instant::now();
+        let (mut c, faces) = read_mesh(f).with_context(|| f.to_string())?;
+        eprintln!("  read {f}: {} vertices, {} triangles in {:.2}s", c.len(), faces.len(), t0.elapsed().as_secs_f32());
         c.n.clear();
         if let Some(t) = t { transform(&mut c, &read_mat(t)?); }
         if let Some(m) = &post { transform(&mut c, m); }
@@ -624,7 +626,9 @@ fn mesh(a: &Args) -> Result<()> {
         }
         let mut seen: rustc_hash::FxHashSet<[u64; 3]> = rustc_hash::FxHashSet::default();
         let n0 = tris.len();
-        for t in keys.chunks_exact(3) {
+        for fc in &faces {
+            if fc.iter().any(|&i| i as usize >= keys.len()) { bail!("{f}: face index out of range"); }
+            let t = [keys[fc[0] as usize], keys[fc[1] as usize], keys[fc[2] as usize]];
             if t[0] == t[1] || t[1] == t[2] || t[0] == t[2] { continue; }
             let mut s = [t[0], t[1], t[2]];
             s.sort_unstable();
@@ -632,7 +636,7 @@ fn mesh(a: &Args) -> Result<()> {
             let m = |k: &u64| { let e = &sum[k]; let n = e.1 as f64; [(e.0[0] / n) as f32, (e.0[1] / n) as f32, (e.0[2] / n) as f32] };
             tris.push([m(&t[0]), m(&t[1]), m(&t[2])]);
         }
-        eprintln!("  {f}: {} triangles -> {}", c.len() / 3, tris.len() - n0);
+        eprintln!("  {f}: {} triangles -> {}", faces.len(), tris.len() - n0);
     }
     let mut w = std::io::BufWriter::new(std::fs::File::create(&a.pos[1])?);
     w.write_all(&[0u8; 80])?;
