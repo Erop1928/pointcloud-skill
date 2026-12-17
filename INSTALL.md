@@ -28,11 +28,12 @@ cargo build --release
 
 ## 3. Python side
 
-Python 3.10+ with `numpy` and `Pillow` (`pip install numpy pillow`). That is all
-`pcv.py` and `crealityscan.py` import. Check:
+Python 3.10+ with `numpy`, `scipy` and `Pillow` (`pip install numpy scipy pillow`).
+That is all `pcv.py`, `crealityscan.py` and `clean.py` (the turntable cleaning of
+`export`) import. Check:
 
 ```sh
-python -c "import sys; sys.path.insert(0, '<skill>/scripts'); import pcv, crealityscan; print('ok')"
+python -c "import sys; sys.path.insert(0, '<skill>/scripts'); import pcv, clean, crealityscan; print('ok')"
 ```
 
 Labels on pictures need a TrueType font with Cyrillic; `pcv._font` tries Arial /
