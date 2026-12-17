@@ -112,6 +112,21 @@ python <skill>/scripts/crealityscan.py export "My scan" OUT # OUT/<project>_s<i>
    orient everything downstream. An STL of a pass is the same points triangulated;
    `pcl` reads either.
    Then one picture per pass (`pcv.render`) to know what each saw.
+   - **Cut off a marker anchor set on the part** in each pass's own file before `align`:
+     moved between passes, it lands in the merge and in the mesh once per pass.
+     `pcl planes pass.ply --json p.json --out p_labels.ply` numbers the faces; render
+     `p_labels.ply` coloured by tag with the ids at the centroids (`pcv.annotate`) and
+     pick the face the anchor stands on. Flip that plane's `n`, `d` if the median of
+     `P @ n - d` over the pass is positive (the part then lies on the negative side), and
+     render the points with `P @ n - d > 0.5` in another colour: if they are the anchor
+     alone, drop them all; if a feature of the part sticks out of that face too (a boss, a
+     cable gland), limit the mask to a box around the anchor. Write a PLY pass with
+     `clean.read_ply` and `clean.write_ply(dst, head, V, keep, F)`, which keeps the
+     triangles whose three corners stay, so a fused session still meshes; another format
+     with `pcv.write_ply`. On a power supply case with the anchor on opposite faces in its
+     two sessions this dropped 1.58 M points of 8.8 M and of 9.3 M; the patch under the
+     anchor's foot that each session never saw is covered by the other in the merge, and
+     the second session's pose changed by under 0.001 mm.
 2. **Register.** `pcl align OUT 1.asc 2.asc 3.asc 4.asc`
    - Passes from one scanner project usually share a coordinate system to a few mm
      (check: equal bboxes). Then ICP from identity is enough. Passes with
