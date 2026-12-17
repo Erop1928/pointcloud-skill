@@ -4,7 +4,7 @@
     python crealityscan.py export PROJECT OUTDIR [--fused] [--no-sheet] [--plane s<i>=<id|none>]...
                                                          copy each session's cloud to OUTDIR as
                                                          <project>_s<i>.ply: Fused.ply if the app has
-                                                         fused the session; else, on macOS with
+                                                         fused the session; else, on macOS or Windows with
                                                          Creality Scan installed, the session fused
                                                          here by the app's library (crealityfuse.py,
                                                          0.5-5 min per session); else, or if that

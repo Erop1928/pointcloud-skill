@@ -16,7 +16,7 @@ the session's frames and keeps the edges (see the Creality Scan section).
 <skill>/pcl/target/release/pcl[.exe]  Rust, rayon; all heavy lifting
 <skill>/scripts/pcv.py                 Python: read PLY, render, sections, frames, annotate
 <skill>/scripts/crealityscan.py        Python: session clouds out of Creality Scan project folders
-<skill>/scripts/crealityfuse.py        Python: Creality Scan's own Fusion on a clone of a project (macOS)
+<skill>/scripts/crealityfuse.py        Python: Creality Scan's own Fusion on a copy of a project (macOS, Windows)
 <skill>/scripts/clean.py              Python: remove the turntable, table and background from a session cloud
 <skill>/scripts/markers.py            Python: register Creality Scan sessions by the markers the scanner saw
 ```
@@ -44,10 +44,14 @@ python <skill>/scripts/crealityscan.py export "My scan" OUT # OUT/<project>_s<i>
   (or set `CREALITYSCAN_PROJECTS`). `project.obp` lists
   the sessions in scan order. `export` takes each session's `result/Fused.ply` when the
   app has fused it (Fusion). A session the app has not fused, export fuses itself on
-  macOS with Creality Scan installed: `crealityfuse.py` runs the app's scan library on an
-  APFS clone of the project (the owner's folder is only read). The skill is pinned to that
-  library's version 3.5.7: on first use it and the libraries it loads are copied out of the
-  app into `~/Library/Caches/pointcloud-skill/liborbbec_scan-3.5.7/` (207 MB) and that copy is
+  macOS or Windows with Creality Scan installed: `crealityfuse.py` runs the app's scan
+  library on a copy of the project (the owner's folder is only read): an APFS clone of the
+  whole project on macOS, on Windows a copy of only the sessions asked for (1–2 GB each,
+  seconds on an SSD) in `%TEMP%`. The skill is pinned to that library's version 3.5.7: on
+  first use it and the libraries it loads are copied out of the app — into
+  `~/Library/Caches/pointcloud-skill/liborbbec_scan-3.5.7/` (207 MB) on macOS, the whole
+  `Plugins\x86_64` folder into `%LOCALAPPDATA%\pointcloud-skill\lib_orbbec_scan-3.5.7\`
+  (330 MB) on Windows — and that copy is
   used from then on, so an app update cannot change the calls under the skill; with no copy
   and another version in the app, index.txt names that version and export falls back to
   model.ply (below). Fusion runs with super detail on, the

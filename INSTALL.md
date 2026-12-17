@@ -54,8 +54,14 @@ export unless the raw data cannot be found.
   `<project>/<session>/result/Fused.ply` once the app has fused it, else the raw
   `<project>/<session>/result/model.ply` (x y z intensity nx ny nz).
   `export` fuses a session the app has not fused itself, through the app's scan
-  library: that needs Creality Scan installed in `/Applications`, macOS only.
-  Elsewhere it exports model.ply and prints a request to press Fusion in the app.
+  library 3.5.7: that needs Creality Scan installed — in `/Applications` on macOS, in
+  `C:\Program Files\CrealityScan` on Windows (64-bit Python, numpy and scipy). On first
+  use the library is copied into a cache (macOS: `~/Library/Caches/pointcloud-skill/`,
+  Windows: `%LOCALAPPDATA%\pointcloud-skill\`); another version in the app and no cache:
+  it exports model.ply instead and prints a request to press Fusion in the app, as on Linux.
+  Fusing on Windows copies the sessions it fuses into `%TEMP%` (1–2 GB each) and removes
+  the copy afterwards. The library also looks for scanners on USB and the network while it
+  works; fusion itself does not need either.
   The SQLite files (`resources.obscan`) are encrypted: do not decode them.
 - **Other scanners** (Revopoint Revo Scan, Shining3D EXStar/EXScan, Artec Studio):
   find their project folder the same way (newest large `.ply`/`.asc`/`.xyz` files

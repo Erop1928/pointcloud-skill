@@ -1,4 +1,4 @@
-"""Fuse Creality Scan sessions with the app's own library, without its window (macOS).
+r"""Fuse Creality Scan sessions with the app's own library, without its window (macOS, Windows).
 
     import crealityfuse
     crealityfuse.available()                    None when fusion can run here, else the reason
@@ -24,8 +24,23 @@ loads through @loader_path (found with otool -L) and StreamingAssets/fps.obconfi
 ~/Library/Caches/pointcloud-skill/liborbbec_scan-3.5.7/ (`cp -c -L`, APFS clones, into a temp
 folder renamed into place); from then on that copy is loaded, whatever version the app is updated
 to. Without the copy and without 3.5.7 in the app, available() names the app's version.
+On Windows (Creality Scan in Program Files, the same library 3.5.7 as lib_orbbec_scan.dll, its
+version read from the DLL's version resource) the whole CrealityScan_Data\Plugins\x86_64 folder
+and three files of StreamingAssets are copied into
+%LOCALAPPDATA%\pointcloud-skill\lib_orbbec_scan-3.5.7\ (330 MB; the Microsoft Store Python keeps it
+in its own package folder, transparently).
 
-fuse() clones the whole project (`cp -c -R`, APFS: no extra space) into a temp folder
+Windows differences: no copy-on-write, so instead of the whole project only the requested
+session folders, the data_dir and the top-level files are copied, and the copy's project.obp
+lists only those sessions (1-2 GB a session, seconds on an SSD). The children run with -E,
+not -I, which would hide the user site-packages holding numpy and scipy. A message struct
+handed to a listener arrives as a pointer (x64 passes a 16-byte struct by reference). The
+child ends with TerminateProcess, since os._exit still runs the DLLs' detach code, where the
+library crashes. Each child gets a fresh fps folder: with fps.obconfig already in it, the
+library crashed in obscan_context_create. The library logs the scanner if one is plugged in
+and searches the network for scanners (UDP), as on macOS.
+
+fuse() clones the whole project (`cp -c -R`, APFS: no extra space; Windows: see above) into a temp folder
 ($TMPDIR/crealityfuse-*) and runs this file as a script on the clone in two child
 processes, one after the other, each importing the clone: the library prints to stdout,
 keeps threads and may crash at exit, so it never loads into the caller. The first child
@@ -102,13 +117,25 @@ from types import SimpleNamespace
 from ctypes import (CFUNCTYPE, POINTER, Structure, byref, c_bool, c_char_p, c_float, c_int, c_int32, c_uint32,
                     c_uint64, c_void_p)
 
-APP = "/Applications/CrealityScan.app"
-APP_PLUGINS = os.path.join(APP, "Contents", "PlugIns")
-APP_STREAMING = os.path.join(APP, "Contents", "Resources", "Data", "StreamingAssets")
-APP_FPS_CONFIG = os.path.expanduser("~/Library/CrealityScan/fps.obconfig")
+WIN = sys.platform == "win32"
 LIB_VERSION = "3.5.7"
-LIB_NAME = f"liborbbec_scan.{LIB_VERSION}.dylib"
-CACHE = os.path.expanduser(f"~/Library/Caches/pointcloud-skill/liborbbec_scan-{LIB_VERSION}")
+if WIN:
+    APP = os.path.join(os.environ.get("ProgramFiles", r"C:\Program Files"), "CrealityScan")
+    APP_PLUGINS = os.path.join(APP, "CrealityScan_Data", "Plugins", "x86_64")
+    APP_STREAMING = os.path.join(APP, "CrealityScan_Data", "StreamingAssets")
+    APP_FPS_CONFIG = os.path.join(os.environ.get("LOCALAPPDATA", ""), "Creality", "CrealityScan", "fps.obconfig")
+    LIB_NAME = "lib_orbbec_scan.dll"
+    CACHE = os.path.join(os.environ.get("LOCALAPPDATA", ""), "pointcloud-skill", f"lib_orbbec_scan-{LIB_VERSION}")
+    # StreamingAssets files the library may read as its algo folder (the Unity bundles are not copied)
+    STREAMING_FILES = ("algo.obconfig", "rot_model_core_1.bin", "tex_model_core_1.bin")
+else:
+    APP = "/Applications/CrealityScan.app"
+    APP_PLUGINS = os.path.join(APP, "Contents", "PlugIns")
+    APP_STREAMING = os.path.join(APP, "Contents", "Resources", "Data", "StreamingAssets")
+    APP_FPS_CONFIG = os.path.expanduser("~/Library/CrealityScan/fps.obconfig")
+    LIB_NAME = f"liborbbec_scan.{LIB_VERSION}.dylib"
+    CACHE = os.path.expanduser(f"~/Library/Caches/pointcloud-skill/liborbbec_scan-{LIB_VERSION}")
+    STREAMING_FILES = ("fps.obconfig",)
 MAX_VOXEL_MM = 0.06
 OB_SCAN_SUCCESS = 0
 EXPORT_FORMAT_PLY = 2
@@ -120,9 +147,25 @@ TIMEOUT_FUSION_S = 3600
 TIMEOUT_EDIT_S = 300
 
 
+def _dll_version(path):
+    """major.minor.patch of the FileVersion in a DLL's version resource, or None."""
+    try:
+        with open(path, "rb") as f:
+            data = f.read()
+    except OSError:
+        return None
+    m = re.search("FileVersion\0+".encode("utf-16-le") + rb"((?:[0-9.]\x00)+)", data)
+    if not m:
+        return None
+    return ".".join(m.group(1).decode("utf-16-le").split(".")[:3])
+
+
 def _app_version():
-    """The version of the newest liborbbec_scan.<version>.dylib in the app (a real file, not a
-    symlink), or None."""
+    """The version of the app's scan library: on Windows from lib_orbbec_scan.dll's version
+    resource, on macOS the newest liborbbec_scan.<version>.dylib (a real file, not a symlink);
+    None when there is none."""
+    if WIN:
+        return _dll_version(os.path.join(APP_PLUGINS, LIB_NAME))
     libs = [p for p in glob.glob(os.path.join(APP_PLUGINS, "liborbbec_scan.*.dylib")) if not os.path.islink(p)]
     ver = lambda p: [int(x) for x in re.findall(r"\d+", os.path.basename(p))]
     return os.path.basename(max(libs, key=ver))[len("liborbbec_scan."):-len(".dylib")] if libs else None
@@ -137,8 +180,29 @@ def library():
         src = os.path.join(APP_PLUGINS, LIB_NAME)
         if not os.path.isfile(src) or os.path.islink(src):
             return None
-        _build_cache()
+        if WIN:
+            if _dll_version(src) != LIB_VERSION:
+                return None
+            _build_cache_win()
+        else:
+            _build_cache()
     return lib
+
+
+def _build_cache_win():
+    """Copy the app's whole Plugins\\x86_64 folder (the library loads some of its neighbours at run
+    time, which an import table does not list) and STREAMING_FILES into CACHE."""
+    os.makedirs(os.path.dirname(CACHE), exist_ok=True)
+    tmp = tempfile.mkdtemp(prefix=os.path.basename(CACHE) + ".", dir=os.path.dirname(CACHE))
+    try:
+        shutil.copytree(APP_PLUGINS, tmp, dirs_exist_ok=True)
+        os.makedirs(os.path.join(tmp, "StreamingAssets"), exist_ok=True)
+        for name in STREAMING_FILES:
+            if os.path.isfile(os.path.join(APP_STREAMING, name)):
+                shutil.copyfile(os.path.join(APP_STREAMING, name), os.path.join(tmp, "StreamingAssets", name))
+        os.rename(tmp, CACHE)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)  # gone already after the rename
 
 
 def _loader_deps(path):
@@ -181,8 +245,10 @@ def _build_cache():
 
 
 def available():
-    if sys.platform != "darwin":
-        return "fusing here needs macOS with Creality Scan installed"
+    if sys.platform != "darwin" and not WIN:
+        return "fusing here needs macOS or Windows with Creality Scan installed"
+    if WIN and ctypes.sizeof(c_void_p) != 8:
+        return "fusing here needs a 64-bit Python"
     try:
         if library():
             return None
@@ -197,19 +263,57 @@ def _sigterm(signum, frame):
     raise SystemExit(128 + signum)
 
 
+def _copy_sessions(proj, clone, sids):
+    """Windows, where a copy is not free: copy the project's top-level files, its data_dir and the
+    session folders `sids` only, and list only those sessions in the copy's project.obp."""
+    with open(os.path.join(proj, "project.obp"), encoding="utf-8") as f:
+        lines = f.read().splitlines()
+    data_dir = next((l.split(":", 1)[1].strip() for l in lines if l.startswith("data_dir:")), None)
+    os.makedirs(clone)
+    for name in os.listdir(proj):
+        src = os.path.join(proj, name)
+        if os.path.isfile(src):
+            shutil.copy2(src, os.path.join(clone, name))
+        elif name == data_dir or name in sids:
+            shutil.copytree(src, os.path.join(clone, name))
+    out, in_sessions = [], False
+    for l in lines:
+        if l.startswith("sessions:"):
+            in_sessions = True
+            out.append(l)
+            out += [f"  - {s}" for s in sids]
+            continue
+        if in_sessions and l.startswith((" ", "\t", "-")):
+            continue  # the original list
+        in_sessions = False
+        out.append(l)
+    with open(os.path.join(clone, "project.obp"), "w", encoding="utf-8", newline="\n") as f:
+        f.write("\n".join(out))
+
+
 @contextlib.contextmanager
-def _cloned(proj):
+def _cloned(proj, sids):
     """A clone of project folder `proj` in a new temp folder: yields (temp folder, clone, None), or
-    (temp folder, None, reason) when cloning fails. The temp folder is removed on the way out.
-    SIGTERM raises SystemExit meanwhile, so subprocess.run kills its child and the folder is
-    removed then too; the previous handler is restored on the way out."""
+    (temp folder, None, reason) when cloning fails. On macOS the whole project is cloned (APFS,
+    no extra space); on Windows only the sessions `sids` are copied (_copy_sessions). The temp
+    folder is removed on the way out. SIGTERM raises SystemExit meanwhile, so subprocess.run kills
+    its child and the folder is removed then too; the previous handler is restored on the way
+    out."""
     prev, tmp = signal.signal(signal.SIGTERM, _sigterm), None
     try:
         tmp = tempfile.mkdtemp(prefix="crealityfuse-")
         clone = os.path.join(tmp, os.path.basename(os.path.normpath(proj)))
-        cp = subprocess.run(["cp", "-c", "-R", proj, clone], capture_output=True, text=True)
-        if cp.returncode:
-            yield tmp, None, f"cloning the project failed: {cp.stderr.strip()}"
+        if WIN:
+            try:
+                _copy_sessions(proj, clone, list(sids))
+                err = None
+            except OSError as e:
+                err = f"copying the project failed: {e}"
+        else:
+            cp = subprocess.run(["cp", "-c", "-R", proj, clone], capture_output=True, text=True)
+            err = f"cloning the project failed: {cp.stderr.strip()}" if cp.returncode else None
+        if err:
+            yield tmp, None, err
         else:
             yield tmp, clone, None
     finally:
@@ -224,7 +328,7 @@ def markers(proj, dests):
     why = available()
     if why:
         return {sid: {"error": why} for sid in dests}
-    with _cloned(proj) as (tmp, clone, err):
+    with _cloned(proj, dests) as (tmp, clone, err):
         if err:
             return {sid: {"error": err} for sid in dests}
         got, rc = _child("markers", clone, tmp, list(dests))
@@ -244,7 +348,7 @@ def fuse(proj, dests, planes=None):
     why = available()
     if why:
         return {sid: {"error": why} for sid in dests}
-    with _cloned(proj) as (tmp, clone, err):
+    with _cloned(proj, dests) as (tmp, clone, err):
         if err:
             return {sid: {"error": err} for sid in dests}
         sids = list(dests)
@@ -303,7 +407,9 @@ def _child(mode, clone, tmp, sids):
     exit code."""
     res_path = os.path.join(tmp, f"{mode}.json")
     with open(os.path.join(tmp, f"{mode}.log"), "wb") as log:
-        rc = subprocess.run([sys.executable, "-I", os.path.abspath(__file__), mode, clone, res_path] + sids,
+        # -I drops the user site-packages, where numpy and scipy usually are on Windows: -E there
+        flags = ["-E"] if WIN else ["-I"]
+        rc = subprocess.run([sys.executable, *flags, os.path.abspath(__file__), mode, clone, res_path] + sids,
                             stdout=log, stderr=subprocess.STDOUT, cwd=tmp).returncode
     res = {}
     if os.path.isfile(res_path):
@@ -346,10 +452,27 @@ class Markers(Structure):
 PROGRESS_CB = CFUNCTYPE(None, c_float)
 STATUS_CB = CFUNCTYPE(None, c_int32)
 RESULT_STATUS_CB = CFUNCTYPE(None, c_int32, c_void_p)
-# OBScanDataMessage / OBScanProcessMessage {int msg_id; void *data} arrive by value:
-# on arm64 in x0 (msg_id in the low 32 bits) and x1 (data).
-MSG_CB = CFUNCTYPE(None, c_uint64, c_void_p)
 EDIT_CB = CFUNCTYPE(None, c_void_p)
+
+
+class Message(Structure):
+    # OBScanDataMessage / OBScanProcessMessage
+    _fields_ = [("msg_id", c_int32), ("data", c_void_p)]
+
+
+if WIN:
+    # The message is passed by value, which on x64 Windows means a pointer to a copy (a 16-byte
+    # struct does not fit a register).
+    MSG_CB = CFUNCTYPE(None, POINTER(Message))
+
+    def _msg_cb(handler):
+        return MSG_CB(lambda p: handler(p.contents.msg_id & 0xffffffff, p.contents.data))
+else:
+    # on arm64 the message arrives in x0 (msg_id in the low 32 bits) and x1 (data)
+    MSG_CB = CFUNCTYPE(None, c_uint64, c_void_p)
+
+    def _msg_cb(handler):
+        return MSG_CB(handler)
 
 
 class Listener(Structure):
@@ -357,6 +480,11 @@ class Listener(Structure):
 
 
 def _load(path):
+    if WIN:
+        # the library's neighbours, also those it loads by name at run time
+        d = os.path.dirname(path)
+        os.add_dll_directory(d)
+        os.environ["PATH"] = d + os.pathsep + os.environ.get("PATH", "")
     lib = ctypes.CDLL(path)
     sigs = {
         "obscan_context_create": [POINTER(c_void_p), POINTER(ContextConfig)],
@@ -390,6 +518,14 @@ def _load(path):
     return lib
 
 
+# paths go to the library as the C runtime's narrow strings: the ANSI code page on Windows
+_ENC = "mbcs" if WIN else "utf-8"
+
+
+def _path(p):
+    return p.encode(_ENC)
+
+
 class LibraryError(Exception):
     pass
 
@@ -403,7 +539,7 @@ def _voxel_range(lib, scan):
     """opt_voxel_size_range of OBScanInformation (min, max in mm): the two floats just before
     the struct's bools, which start at byte 48 (super_detail_state at byte 51 flips with
     obscan_scan_config_super_detail). The dump gives the field order, not the array sizes."""
-    buf = ctypes.create_string_buffer(64)
+    buf = ctypes.create_string_buffer(4096)  # the struct's size is not known; it is smaller
     _check(lib.obscan_scan_get_infomation(scan, buf), "obscan_scan_get_infomation")
     return c_float.from_buffer_copy(buf.raw[40:44]).value, c_float.from_buffer_copy(buf.raw[44:48]).value
 
@@ -440,14 +576,18 @@ def _open(proj, work, on_process=None):
     callbacks and buffers alive. on_process(lib, msg, data) gets the library's process messages."""
     log_dir, fps_dir = os.path.join(work, "logs"), os.path.join(work, "fps")
     os.makedirs(log_dir, exist_ok=True)
-    os.makedirs(fps_dir, exist_ok=True)
+    # a fresh fps folder per process: on Windows the library crashes in obscan_context_create
+    # (access violation) when the folder already held fps.obconfig before the process started,
+    # e.g. after the cleaning child
+    shutil.rmtree(fps_dir, ignore_errors=True)
+    os.makedirs(fps_dir)
     # The library takes a folder for its computer-performance test result (fps.obconfig):
     # a copy of the app's file in the temp folder, so nothing is written next to the app's.
     if os.path.isfile(APP_FPS_CONFIG):
         shutil.copyfile(APP_FPS_CONFIG, os.path.join(fps_dir, "fps.obconfig"))
     lib = _load(library())
     streaming = os.path.join(CACHE, "StreamingAssets")
-    cfg = ContextConfig(streaming.encode(), log_dir.encode(), log_dir.encode(), fps_dir.encode())
+    cfg = ContextConfig(_path(streaming), _path(log_dir), _path(log_dir), _path(fps_dir))
     ctx = c_void_p()
     _check(lib.obscan_context_create(byref(ctx), byref(cfg)), "obscan_context_create")
     _check(lib.obscan_static_set_use_delta_update(True), "obscan_static_set_use_delta_update")
@@ -464,7 +604,7 @@ def _open(proj, work, on_process=None):
         if on_process:
             on_process(lib, msg, data)
 
-    data_listener, process_listener = Listener(MSG_CB(on_data)), Listener(MSG_CB(on_proc))
+    data_listener, process_listener = Listener(_msg_cb(on_data)), Listener(_msg_cb(on_proc))
     # the library refuses to import without a data listener
     _check(lib.obscan_context_add_data_msg_listener(ctx, ctypes.addressof(data_listener)), "add_data_msg_listener")
     _check(lib.obscan_context_add_process_msg_listener(ctx, ctypes.addressof(process_listener)), "add_process_msg_listener")
@@ -479,7 +619,7 @@ def _open(proj, work, on_process=None):
             done.set()
 
         keep += [PROGRESS_CB(lambda p: None), RESULT_STATUS_CB(on_import)]
-        _check(lib.obscan_context_import_session(ctx, keep[-2], os.path.join(proj, "project.obp").encode(), keep[-1], False),
+        _check(lib.obscan_context_import_session(ctx, keep[-2], _path(os.path.join(proj, "project.obp")), keep[-1], False),
                "obscan_context_import_session")
         if not done.wait(TIMEOUT_IMPORT_S):
             raise LibraryError(f"the project import did not finish in {TIMEOUT_IMPORT_S} s")
@@ -493,7 +633,7 @@ def _open(proj, work, on_process=None):
             h, p = c_void_p(), c_void_p()
             _check(lib.obscan_session_get_scan_handle_with_index(session, k, byref(h)), "get_scan_handle_with_index")
             _check(lib.obscan_scan_get_data_absolute_dir(h, byref(p)), "obscan_scan_get_data_absolute_dir")
-            handles[os.path.basename(os.path.normpath(ctypes.string_at(p.value).decode()))] = h
+            handles[os.path.basename(os.path.normpath(ctypes.string_at(p.value).decode(_ENC, "replace")))] = h
         yield lib, handles, SimpleNamespace(proj=proj, work=work, log_dir=log_dir, keep=keep)
     finally:
         # close the project's databases before the process ends
@@ -534,7 +674,9 @@ def _clean_session(lib, scan, sid, env, planes):
     pc = _raw_points(lib, scan)
     pts = np.ctypeslib.as_array((c_float * (4 * pc.num)).from_address(pc.points)).reshape(-1, 4)
     nrm = np.ctypeslib.as_array((c_float * (4 * pc.num)).from_address(pc.normals)).reshape(-1, 4)
-    P, N = pts[:, :3] * 1000.0, nrm[:, :3].astype(np.float64)  # the library works in metres
+    # the library works in metres; float64 as clean.py's own reading of model.ply: in float32 the
+    # same session can get another decision (a refusal became "nothing to clean")
+    P, N = pts[:, :3].astype(np.float64) * 1000.0, nrm[:, :3].astype(np.float64)
     res = clean.detect(P, N, plane=planes.get(sid))
     if res is not None and "refused" in res:
         png = os.path.join(env.work, f"{sid}_planes.png")
@@ -630,6 +772,8 @@ def _run(proj, res_path, sids, per_session, on_process=None):
 if __name__ == "__main__":
     # child process of fuse() and markers(): clean|fuse|markers PROJECT (the clone) RESULT_JSON SESSION_ID...
     mode, proj, res_path, sids = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4:]
+    import faulthandler
+    faulthandler.enable()  # a crash in the library leaves the Python stack in the child's log
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # clean.py, as -I drops the script's folder
     os.chdir(os.path.dirname(res_path))  # the library's device layer works in the current folder
     try:
@@ -652,4 +796,11 @@ if __name__ == "__main__":
         _write(res_path, res)
         code = 1
     sys.stdout.flush()
-    os._exit(code)  # skip the library's static destructors, which may crash at exit
+    # skip the library's static destructors, which may crash at exit; on Windows os._exit still
+    # runs every DLL's detach code, where the library crashes, so the process terminates itself
+    if WIN:
+        k32 = ctypes.WinDLL("kernel32")
+        k32.GetCurrentProcess.restype = c_void_p
+        k32.TerminateProcess.argtypes = [c_void_p, c_uint32]
+        k32.TerminateProcess(k32.GetCurrentProcess(), code)
+    os._exit(code)

@@ -15,5 +15,6 @@ asks the person for the caliper readings and photos the scan cannot give.
 Setting it up on a new machine (Windows, macOS, Linux): **[INSTALL.md](INSTALL.md)** —
 written for the agent doing the install. The method itself: **[SKILL.md](SKILL.md)**.
 
-Tested on Windows with Creality Scan 4.x (Pika) and on macOS with Creality Scan 4.3.5
+Tested on Windows with Creality Scan 4.x (Pika; fusion through the app's library 3.5.7) and on
+macOS with Creality Scan 4.3.5
 (Raptor).
