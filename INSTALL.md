@@ -28,11 +28,12 @@ cargo build --release
 
 ## 3. Python side
 
-Python 3.10+ with `numpy` and `Pillow` (`pip install numpy pillow`). That is all
-`pcv.py` and `crealityscan.py` import. Check:
+Python 3.10+ with `numpy`, `scipy` and `Pillow` (`pip install numpy scipy pillow`).
+That is all `pcv.py`, `crealityscan.py` and `clean.py` (the turntable cleaning of
+`export`) import. Check:
 
 ```sh
-python -c "import sys; sys.path.insert(0, '<skill>/scripts'); import pcv, crealityscan; print('ok')"
+python -c "import sys; sys.path.insert(0, '<skill>/scripts'); import pcv, clean, crealityscan; print('ok')"
 ```
 
 Labels on pictures need a TrueType font with Cyrillic; `pcv._font` tries Arial /
@@ -45,12 +46,16 @@ Ask the person which scanner and app they use, then look; do not ask them to
 export unless the raw data cannot be found.
 
 - **Creality Scan** (Raptor, Otter, Pika, Ferret): `python <skill>/scripts/crealityscan.py list`.
-  Windows: `%LOCALAPPDATA%\Creality\CrealityScan\Projects`. macOS: the location has
-  not been checked; the script tries `~/Library/Application Support/...`, then
+  Windows: `%LOCALAPPDATA%\Creality\CrealityScan\Projects`. macOS:
+  `~/Library/CrealityScan/Projects` (Creality Scan 4.3.5). Elsewhere the script
   searches `~/Library` and `~` for a folder holding `project.obp`. If it finds none,
   search yourself (`find ~ -name project.obp 2>/dev/null`) and pass the folder as
   `CREALITYSCAN_PROJECTS=/path/to/Projects`. Each session's cloud is
+  `<project>/<session>/result/Fused.ply` once the app has fused it, else the raw
   `<project>/<session>/result/model.ply` (x y z intensity nx ny nz).
+  `export` fuses a session the app has not fused itself, through the app's scan
+  library: that needs Creality Scan installed in `/Applications`, macOS only.
+  Elsewhere it exports model.ply and prints a request to press Fusion in the app.
   The SQLite files (`resources.obscan`) are encrypted: do not decode them.
 - **Other scanners** (Revopoint Revo Scan, Shining3D EXStar/EXScan, Artec Studio):
   find their project folder the same way (newest large `.ply`/`.asc`/`.xyz` files

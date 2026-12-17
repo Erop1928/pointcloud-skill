@@ -8,12 +8,16 @@ version: 1
 
 Professional reverse engineers skip the scanner's mesh fusion — it eats edges and
 small features — and model straight on the point cloud. This skill does the
-same: register the raw passes yourself, keep every point, measure on the cloud.
+same: register the passes yourself, keep every point, measure on the cloud. The one
+fusion worth taking is Creality Scan's per-session Fused.ply: it is rebuilt from all of
+the session's frames and keeps the edges (see the Creality Scan section).
 
 ```
 <skill>/pcl/target/release/pcl[.exe]  Rust, rayon; all heavy lifting
 <skill>/scripts/pcv.py                 Python: read PLY, render, sections, frames, annotate
 <skill>/scripts/crealityscan.py        Python: session clouds out of Creality Scan project folders
+<skill>/scripts/crealityfuse.py        Python: Creality Scan's own Fusion on a clone of a project (macOS)
+<skill>/scripts/clean.py              Python: remove the turntable, table and background from a session cloud
 ```
 
 Build once (Rust ≥ 1.85; setup on a new machine: INSTALL.md): `cargo build --release` in `<skill>/pcl`. Run `pcl` with no
@@ -34,18 +38,69 @@ python <skill>/scripts/crealityscan.py list               # projects, sessions, 
 python <skill>/scripts/crealityscan.py export "My scan" OUT # OUT/<project>_s<i>.ply + a 4-view sheet each
 ```
 
-- Root: `%LOCALAPPDATA%\Creality\CrealityScan\Projects\<project>` on Windows; elsewhere the
-  script searches (or set `CREALITYSCAN_PROJECTS`). `project.obp` lists
-  the sessions in scan order. Each session's `result/model.ply` is its point cloud:
-  x y z intensity nx ny nz, ~0.07 mm spacing, not fused; `pcl` and `pcv` read it as
-  is. `result/Fused.ply` is the app's mesh (`--fused` to copy it too).
+- Root: `%LOCALAPPDATA%\Creality\CrealityScan\Projects\<project>` on Windows,
+  `~/Library/CrealityScan/Projects/<project>` on macOS; elsewhere the script searches
+  (or set `CREALITYSCAN_PROJECTS`). `project.obp` lists
+  the sessions in scan order. `export` takes each session's `result/Fused.ply` when the
+  app has fused it (Fusion). A session the app has not fused, export fuses itself on
+  macOS with Creality Scan installed: `crealityfuse.py` runs the app's scan library on an
+  APFS clone of the project (the owner's folder is only read), super detail on, the
+  library's default voxel capped at 0.06 mm but not below the finest voxel the library
+  allows for the scan after cleaning: 0.09–0.1 mm while a whole turntable and background are
+  left in, 0.04–0.05 mm for the same sessions after deleting them in the app. So before
+  fusing, export removes the turntable or table and the background from every session it
+  fuses itself (`clean.py`, through the library, on the clone): the owner does not clean
+  in the app. It finds the plane the object stands on and drops everything below it, a
+  ~0.6 mm strip above it where the object touches it (the object's own bottom at the
+  contact goes with the strip), and every piece not attached to the object; a marker
+  anchor touching the object stays. A cloud with no support plane loses only the small
+  pieces not attached to the object. Fusion
+  takes 0.5–5 min per session on an M4 laptop (262 s for 5 100 frames), so give export
+  minutes when several sessions need it. index.txt says it was fused here and at what
+  voxel, and what the cleaning removed; `<project>_s<i>_clean.png` shows the cloud before
+  (grey below the plane, red the strip, orange the pieces dropped) and after: look at it.
+  Fusion brings back fragments the raw cloud did not have (streaks at the level of the
+  table that was cut off), so export then drops the small pieces (under 1 % of the object)
+  of the fused cloud not attached to it: the session's line says how many ("after
+  fusion: ..."), and
+  `<project>_s<i>_detached.png` shows them.
+  When the detector cannot tell which plane the object stands on, export fuses nothing,
+  exits with code 2 and index.txt has a REFUSED line with the reason for each such session
+  and `<project>_s<i>_planes.png`, the candidate planes with their ids: open the picture,
+  take the id of the plane directly under the object (the turntable disc, not the table
+  under it), or `none` if the session has no table, and run export again with
+  `--plane s<i>=<id>` (or `=none`) for every refused session. Accepted sessions are fused
+  in that second run.
+  The detector cuts only by a plane that has almost nothing under it and reaches well
+  beyond what stands on it; a base or ledge of the part that looks like a table from above
+  leads to a refusal, and the answer is then the table's id, never the part's. A turntable
+  almost entirely covered by a large part may be left in ("cleaning: nothing to remove" or
+  "no support plane found").
+  When `_clean.png` shows a wrong cut or the table left in, clean that session in the app
+  by hand AND press Fusion there, then export again: export copies app-fused sessions as
+  they are, while a session the app has not fused is cleaned again by the detector. When the scan's minimum still held the voxel
+  above 0.06 mm after the cleaning, the line says so: relay it to the owner. Where fusion is unavailable or fails, export copies the raw
+  `result/model.ply` (x y z intensity nx ny nz, ~0.07–0.14 mm spacing) cleaned the same
+  way and prints a line asking for Fusion on that session in the app: relay it to the
+  owner. `pcl` and `pcv` read either file as is. Fusion rebuilds the session
+  from all of its frames: 7.9 M points against 0.36 M in model.ply for one session of a
+  90 mm part. In a Fused.ply the app made, the turntable, table and clutter around the
+  part are gone only where they were deleted in the app, and a deletion made on the fused
+  mesh reaches Fused.ply alone; export copies those as they are. Export cleans each session
+  it fuses itself and the raw model.ply it falls back to; left in, they can be larger than
+  the part and outweigh it in registration. Pieces missing from model.ply can come back
+  in Fused.ply: in one project up to 3.6 % of a session's vertices, fragments up to 30 mm
+  across and 20 mm off the raw surface. The export sheet shows them.
+  On that 90 mm cylinder Fused.ply was as flat and as sharp as model.ply (end face rms
+  0.029 vs 0.031 mm, rim at full radius 0.1 mm below the face in both) with fewer
+  outliers. `--fused` also copies the app's merged `Mesh.ply`.
 - Sessions of one project are in separate frames: `pcl align OUT s1.ply s2.ply ...
   --global 1`. Three sessions of a sprayed medium-format holder registered at p50
   0.04–0.08 mm, overlap 46–91 %. Check the merged sheet coloured by session: a
   door or slide that moved between sessions shows as two copies.
 - `resources.obscan` (SQLite) holds the raw frames, poses and markers, but its
-  blobs are encrypted (the app ships aes256.dll). Leave them alone: model.ply is
-  the same data, already reconstructed.
+  blobs are encrypted (the app ships aes256.dll). Leave them alone: Fused.ply is that
+  data reconstructed by the app's own library, and export fuses a session the app has not.
 - The app may still be writing (`-wal` files): copy, never write into its folders.
 - Look at older projects too: the camera body or the part's mating piece is often
   already scanned there (a camera body next to its film holder).
@@ -57,6 +112,21 @@ python <skill>/scripts/crealityscan.py export "My scan" OUT # OUT/<project>_s<i>
    orient everything downstream. An STL of a pass is the same points triangulated;
    `pcl` reads either.
    Then one picture per pass (`pcv.render`) to know what each saw.
+   - **Cut off a marker anchor set on the part** in each pass's own file before `align`:
+     moved between passes, it lands in the merge and in the mesh once per pass.
+     `pcl planes pass.ply --json p.json --out p_labels.ply` numbers the faces; render
+     `p_labels.ply` coloured by tag with the ids at the centroids (`pcv.annotate`) and
+     pick the face the anchor stands on. Flip that plane's `n`, `d` if the median of
+     `P @ n - d` over the pass is positive (the part then lies on the negative side), and
+     render the points with `P @ n - d > 0.5` in another colour: if they are the anchor
+     alone, drop them all; if a feature of the part sticks out of that face too (a boss, a
+     cable gland), limit the mask to a box around the anchor. Write a PLY pass with
+     `clean.read_ply` and `clean.write_ply(dst, head, V, keep, F)`, which keeps the
+     triangles whose three corners stay, so a fused session still meshes; another format
+     with `pcv.write_ply`. On a power supply case with the anchor on opposite faces in its
+     two sessions this dropped 1.58 M points of 8.8 M and of 9.3 M; the patch under the
+     anchor's foot that each session never saw is covered by the other in the merge, and
+     the second session's pose changed by under 0.001 mm.
 2. **Register.** `pcl align OUT 1.asc 2.asc 3.asc 4.asc`
    - Passes from one scanner project usually share a coordinate system to a few mm
      (check: equal bboxes). Then ICP from identity is enough. Passes with
@@ -217,8 +287,9 @@ one question, the deviation loop.
 - **Dark and glossy plastic** scans noisy (plane rms 0.07 mm vs 0.025 on matte);
   the pass that saw a face most squarely is the clean one — `aligned{i}.ply` shows
   which. Average, do not pick, unless one pass is visibly worse there.
-- **Fused scanner meshes round edges and drop sub-mm detail**; the voxel-averaged
-  cloud at 0.1 mm keeps both. Do not smooth the cloud before measuring; noise
+- **A fused mesh may round edges and drop sub-mm detail**: check one sharp edge
+  against the raw cloud before trusting it (Creality's per-session Fused.ply passed
+  that check, see above). Do not smooth the cloud before measuring; noise
   averages out in a fit, an edge smoothed away does not come back.
 - **The scanner's own mesh export may be skin + cap** — see the `scan-to-cad` skill.
 
