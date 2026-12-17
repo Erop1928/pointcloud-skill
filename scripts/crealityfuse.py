@@ -8,6 +8,22 @@
                                                 DST; returns {SID: result}; `planes` is the
                                                 support plane chosen for a session after a
                                                 refusal (clean.detect's plane argument)
+    crealityfuse.markers(PROJECT, {SID: DST, ...})
+                                                write the markers the scanner saw in each session
+                                                SID to its DST, one per line: x y z nx ny nz r
+                                                (mm, the session's own frame, as its model.ply
+                                                and Fused.ply); the k-th line (from 0) is marker k
+                                                of the library's list, which is stable for a
+                                                session and unrelated between sessions; returns
+                                                {SID: {"markers": count, "path": DST}} or
+                                                {SID: {"error": ...}}
+
+The library is pinned to liborbbec_scan 3.5.7 (Creality Scan 4.3.5): the calls and struct layouts
+below were read from that build. On first use it is copied from the app with every library it
+loads through @loader_path (found with otool -L) and StreamingAssets/fps.obconfig into
+~/Library/Caches/pointcloud-skill/liborbbec_scan-3.5.7/ (`cp -c -L`, APFS clones, into a temp
+folder renamed into place); from then on that copy is loaded, whatever version the app is updated
+to. Without the copy and without 3.5.7 in the app, available() names the app's version.
 
 fuse() clones the whole project (`cp -c -R`, APFS: no extra space) into a temp folder
 ($TMPDIR/crealityfuse-*) and runs this file as a script on the clone in two child
@@ -47,8 +63,12 @@ reason, "png": the candidate planes' picture, copied to DST without ".ply" + "_p
 for a refused session and {"waiting": True} for the others; the caller picks a plane from
 the picture and calls again with `planes`.
 
-Library calls, in the order Creality Scan 4.3.5 makes them (liborbbec_scan under
-/Applications/CrealityScan.app/Contents/PlugIns):
+markers() clones the project the same way and runs one child, "markers", which imports the
+clone and reads each session's markers with obscan_scan_get_markers (centres and normals as
+float4, radius as float, metres; the arrays belong to the library and are copied before the
+session is destroyed); the clone is removed as after fuse().
+
+Library calls, in the order Creality Scan 4.3.5 makes them:
     obscan_context_create -> obscan_static_set_use_delta_update(true)
     -> obscan_context_add_data_msg_listener -> obscan_context_add_process_msg_listener
     -> obscan_context_import_session(project.obp), session handle in the status callback
@@ -83,7 +103,12 @@ from ctypes import (CFUNCTYPE, POINTER, Structure, byref, c_bool, c_char_p, c_fl
                     c_uint64, c_void_p)
 
 APP = "/Applications/CrealityScan.app"
+APP_PLUGINS = os.path.join(APP, "Contents", "PlugIns")
+APP_STREAMING = os.path.join(APP, "Contents", "Resources", "Data", "StreamingAssets")
 APP_FPS_CONFIG = os.path.expanduser("~/Library/CrealityScan/fps.obconfig")
+LIB_VERSION = "3.5.7"
+LIB_NAME = f"liborbbec_scan.{LIB_VERSION}.dylib"
+CACHE = os.path.expanduser(f"~/Library/Caches/pointcloud-skill/liborbbec_scan-{LIB_VERSION}")
 MAX_VOXEL_MM = 0.06
 OB_SCAN_SUCCESS = 0
 EXPORT_FORMAT_PLY = 2
@@ -95,24 +120,123 @@ TIMEOUT_FUSION_S = 3600
 TIMEOUT_EDIT_S = 300
 
 
-def library():
-    """The newest liborbbec_scan.<version>.dylib in the app (a real file, not a symlink), or None."""
-    libs = [p for p in glob.glob(os.path.join(APP, "Contents", "PlugIns", "liborbbec_scan.*.dylib"))
-            if not os.path.islink(p)]
+def _app_version():
+    """The version of the newest liborbbec_scan.<version>.dylib in the app (a real file, not a
+    symlink), or None."""
+    libs = [p for p in glob.glob(os.path.join(APP_PLUGINS, "liborbbec_scan.*.dylib")) if not os.path.islink(p)]
     ver = lambda p: [int(x) for x in re.findall(r"\d+", os.path.basename(p))]
-    return max(libs, key=ver) if libs else None
+    return os.path.basename(max(libs, key=ver))[len("liborbbec_scan."):-len(".dylib")] if libs else None
+
+
+def library():
+    """liborbbec_scan LIB_VERSION in CACHE, which is built from the app on first use; None when the
+    cache is missing and the app has no real liborbbec_scan.LIB_VERSION.dylib. OSError when
+    building the cache fails."""
+    lib = os.path.join(CACHE, LIB_NAME)
+    if not os.path.isfile(lib):
+        src = os.path.join(APP_PLUGINS, LIB_NAME)
+        if not os.path.isfile(src) or os.path.islink(src):
+            return None
+        _build_cache()
+    return lib
+
+
+def _loader_deps(path):
+    """Names of the libraries `path` loads from its own folder (@loader_path/<name>), without its
+    own install name, which otool -L lists too."""
+    def names(flag):
+        r = subprocess.run(["otool", flag, path], capture_output=True, text=True)
+        if r.returncode:
+            raise OSError(f"otool {flag} {path}: {r.stderr.strip()}")
+        return {l.split()[0][len("@loader_path/"):] for l in r.stdout.splitlines()
+                if l.strip().startswith("@loader_path/")}
+    return names("-L") - names("-D")
+
+
+def _cp(src, dst):
+    r = subprocess.run(["cp", "-c", "-L", src, dst], capture_output=True, text=True)
+    if r.returncode:
+        raise OSError(f"cp {src}: {r.stderr.strip()}")
+
+
+def _build_cache():
+    """Copy LIB_NAME and every library it loads through @loader_path, under the names it loads them
+    by (the app's symlinks resolved), and StreamingAssets/fps.obconfig from the app into CACHE."""
+    os.makedirs(os.path.dirname(CACHE), exist_ok=True)
+    tmp = tempfile.mkdtemp(prefix=os.path.basename(CACHE) + ".", dir=os.path.dirname(CACHE))
+    try:
+        todo, done = [LIB_NAME], set()
+        while todo:
+            name = todo.pop()
+            if name in done:
+                continue
+            done.add(name)
+            _cp(os.path.join(APP_PLUGINS, name), os.path.join(tmp, name))
+            todo += _loader_deps(os.path.join(APP_PLUGINS, name))
+        os.mkdir(os.path.join(tmp, "StreamingAssets"))
+        _cp(os.path.join(APP_STREAMING, "fps.obconfig"), os.path.join(tmp, "StreamingAssets", "fps.obconfig"))
+        os.rename(tmp, CACHE)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)  # gone already after the rename
 
 
 def available():
     if sys.platform != "darwin":
         return "fusing here needs macOS with Creality Scan installed"
-    if not library():
-        return f"Creality Scan's scan library was not found under {APP}"
-    return None
+    try:
+        if library():
+            return None
+    except OSError as e:
+        return f"copying Creality Scan's scan library {LIB_VERSION} into {CACHE} failed: {e}"
+    found = _app_version()
+    return (f"this skill drives Creality Scan's scan library {LIB_VERSION}, which is neither in {CACHE} nor in "
+            f"the app, which has " + (f"version {found}" if found else f"no scan library under {APP_PLUGINS}"))
 
 
 def _sigterm(signum, frame):
     raise SystemExit(128 + signum)
+
+
+@contextlib.contextmanager
+def _cloned(proj):
+    """A clone of project folder `proj` in a new temp folder: yields (temp folder, clone, None), or
+    (temp folder, None, reason) when cloning fails. The temp folder is removed on the way out.
+    SIGTERM raises SystemExit meanwhile, so subprocess.run kills its child and the folder is
+    removed then too; the previous handler is restored on the way out."""
+    prev, tmp = signal.signal(signal.SIGTERM, _sigterm), None
+    try:
+        tmp = tempfile.mkdtemp(prefix="crealityfuse-")
+        clone = os.path.join(tmp, os.path.basename(os.path.normpath(proj)))
+        cp = subprocess.run(["cp", "-c", "-R", proj, clone], capture_output=True, text=True)
+        if cp.returncode:
+            yield tmp, None, f"cloning the project failed: {cp.stderr.strip()}"
+        else:
+            yield tmp, clone, None
+    finally:
+        if tmp:
+            shutil.rmtree(tmp, ignore_errors=True)
+        signal.signal(signal.SIGTERM, prev)
+
+
+def markers(proj, dests):
+    """Write the markers of the sessions {session id: dst} of project folder `proj`; see the module
+    docstring."""
+    why = available()
+    if why:
+        return {sid: {"error": why} for sid in dests}
+    with _cloned(proj) as (tmp, clone, err):
+        if err:
+            return {sid: {"error": err} for sid in dests}
+        got, rc = _child("markers", clone, tmp, list(dests))
+        out = {}
+        for sid, dst in dests.items():
+            r = got.get(sid) or {"error": got.get("error") or f"the markers process exited with code {rc}"}
+            if "markers" in r:
+                with open(dst, "w", encoding="utf-8") as f:
+                    f.writelines(" ".join(f"{v:.6f}" for v in m) + "\n" for m in r["markers"])
+                r = {"markers": len(r["markers"]), "path": dst}
+            out[sid] = r
+        return out
 
 
 def fuse(proj, dests, planes=None):
@@ -120,15 +244,9 @@ def fuse(proj, dests, planes=None):
     why = available()
     if why:
         return {sid: {"error": why} for sid in dests}
-    # SIGTERM raises SystemExit while this runs, so subprocess.run kills the child and the
-    # finally below removes the clone; the previous handler is restored on the way out
-    prev, tmp = signal.signal(signal.SIGTERM, _sigterm), None
-    try:
-        tmp = tempfile.mkdtemp(prefix="crealityfuse-")
-        clone = os.path.join(tmp, os.path.basename(os.path.normpath(proj)))
-        cp = subprocess.run(["cp", "-c", "-R", proj, clone], capture_output=True, text=True)
-        if cp.returncode:
-            return {sid: {"error": f"cloning the project failed: {cp.stderr.strip()}"} for sid in dests}
+    with _cloned(proj) as (tmp, clone, err):
+        if err:
+            return {sid: {"error": err} for sid in dests}
         sids = list(dests)
         with open(os.path.join(tmp, "planes.json"), "w", encoding="utf-8") as f:
             json.dump(planes or {}, f)
@@ -158,10 +276,6 @@ def fuse(proj, dests, planes=None):
             r["clean"] = c
             out[sid] = r
         return out
-    finally:
-        if tmp:
-            shutil.rmtree(tmp, ignore_errors=True)
-        signal.signal(signal.SIGTERM, prev)
 
 
 def _refusal(c, dst):
@@ -185,7 +299,8 @@ def _verified(c, raw_points, crc):
 
 
 def _child(mode, clone, tmp, sids):
-    """Run this file as a child on the clone (mode "clean" or "fuse"); its results and exit code."""
+    """Run this file as a child on the clone (mode "clean", "fuse" or "markers"); its results and
+    exit code."""
     res_path = os.path.join(tmp, f"{mode}.json")
     with open(os.path.join(tmp, f"{mode}.log"), "wb") as log:
         rc = subprocess.run([sys.executable, "-I", os.path.abspath(__file__), mode, clone, res_path] + sids,
@@ -222,6 +337,12 @@ class Indexs(Structure):
     _fields_ = [("idxs", c_void_p), ("num", c_int32)]
 
 
+class Markers(Structure):
+    # obscan_scan_get_markers: num markers, then float4 centres and float4 normals (4th = 0) and a
+    # float radius each, metres, owned by the library until the session is destroyed
+    _fields_ = [("num", c_uint32), ("points", c_void_p), ("normals", c_void_p), ("radius", c_void_p)]
+
+
 PROGRESS_CB = CFUNCTYPE(None, c_float)
 STATUS_CB = CFUNCTYPE(None, c_int32)
 RESULT_STATUS_CB = CFUNCTYPE(None, c_int32, c_void_p)
@@ -252,6 +373,7 @@ def _load(path):
         "obscan_session_get_scans_size": [c_void_p, POINTER(c_int)],
         "obscan_session_get_scan_handle_with_index": [c_void_p, c_int, POINTER(c_void_p)],
         "obscan_scan_get_raw_cloud": [c_void_p, POINTER(PointClouds)],
+        "obscan_scan_get_markers": [c_void_p, POINTER(Markers)],
         "obscan_scan_edit_scan_data_results_with_index": [c_void_p, c_int, Indexs, Indexs, EDIT_CB],
         "obscan_scan_get_data_absolute_dir": [c_void_p, POINTER(c_void_p)],
         "obscan_scan_get_infomation": [c_void_p, c_void_p],
@@ -324,7 +446,7 @@ def _open(proj, work, on_process=None):
     if os.path.isfile(APP_FPS_CONFIG):
         shutil.copyfile(APP_FPS_CONFIG, os.path.join(fps_dir, "fps.obconfig"))
     lib = _load(library())
-    streaming = os.path.join(APP, "Contents", "Resources", "Data", "StreamingAssets")
+    streaming = os.path.join(CACHE, "StreamingAssets")
     cfg = ContextConfig(streaming.encode(), log_dir.encode(), log_dir.encode(), fps_dir.encode())
     ctx = c_void_p()
     _check(lib.obscan_context_create(byref(ctx), byref(cfg)), "obscan_context_create")
@@ -386,6 +508,20 @@ def _raw_points(lib, scan):
     pc = PointClouds()
     _check(lib.obscan_scan_get_raw_cloud(scan, byref(pc)), "obscan_scan_get_raw_cloud")
     return pc
+
+
+def _session_markers(lib, scan, sid, env):
+    """The session's markers in its own frame: {"markers": [[x, y, z, nx, ny, nz, radius], ...]},
+    mm, in the library's order."""
+    m = Markers()
+    _check(lib.obscan_scan_get_markers(scan, byref(m)), "obscan_scan_get_markers")
+    if not m.num:
+        return {"markers": []}
+    P = (c_float * (4 * m.num)).from_address(m.points)
+    N = (c_float * (4 * m.num)).from_address(m.normals)
+    R = (c_float * m.num).from_address(m.radius)
+    return {"markers": [[P[4 * k] * 1000.0, P[4 * k + 1] * 1000.0, P[4 * k + 2] * 1000.0,
+                         N[4 * k], N[4 * k + 1], N[4 * k + 2], R[k] * 1000.0] for k in range(m.num)]}
 
 
 def _clean_session(lib, scan, sid, env, planes):
@@ -492,7 +628,7 @@ def _run(proj, res_path, sids, per_session, on_process=None):
 
 
 if __name__ == "__main__":
-    # child process of fuse(): clean|fuse PROJECT (the clone) RESULT_JSON SESSION_ID...
+    # child process of fuse() and markers(): clean|fuse|markers PROJECT (the clone) RESULT_JSON SESSION_ID...
     mode, proj, res_path, sids = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4:]
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # clean.py, as -I drops the script's folder
     os.chdir(os.path.dirname(res_path))  # the library's device layer works in the current folder
@@ -500,6 +636,8 @@ if __name__ == "__main__":
         if mode == "clean":
             with open(os.path.join(os.path.dirname(res_path), "planes.json"), encoding="utf-8") as f:
                 _run(proj, res_path, sids, functools.partial(_clean_session, planes=json.load(f)))
+        elif mode == "markers":
+            _run(proj, res_path, sids, _session_markers)
         else:
             current = {}  # the scan being fused, for the voxel-change message
             _run(proj, res_path, sids, functools.partial(_fuse_session, current=current),

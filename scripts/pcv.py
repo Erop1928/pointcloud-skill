@@ -176,8 +176,9 @@ def _font(size):
 
 
 def annotate(out, image, marks=(), arrows=(), boxes=(), note=None, scale=1.0):
-    """Mark places on a picture for the owner: marks [(u, v, "A")], arrows [((u0,v0),(u1,v1),"A")]
-    for a dimension to measure (draws a double-headed line), boxes [(u0,v0,u1,v1,"B")].
+    """Mark places on a picture for the owner: marks [(u, v, "A")], or [(u, v, "A", (r, g, b))] in
+    that colour, arrows [((u0,v0),(u1,v1),"A")] for a dimension to measure (draws a double-headed
+    line), boxes [(u0,v0,u1,v1,"B")].
     Coordinates are pixels of `image` (render() returns a projector from mm to pixels)."""
     from PIL import Image, ImageDraw
     F, Fs = _font(22), _font(18)
@@ -187,14 +188,14 @@ def annotate(out, image, marks=(), arrows=(), boxes=(), note=None, scale=1.0):
     dr = ImageDraw.Draw(im)
     red = (220, 20, 60)
 
-    def lab(u, v, t):
+    def lab(u, v, t, col=red):
         w = dr.textlength(t, font=F)
-        dr.rectangle([u - 3, v - 3, u + w + 5, v + 26], fill=(255, 255, 200), outline=red, width=2)
-        dr.text((u + 1, v), t, fill=red, font=F)
-    for u, v, t in marks:
-        u, v = u * scale, v * scale
-        dr.ellipse([u - 7, v - 7, u + 7, v + 7], outline=red, width=3)
-        lab(u + 10, v - 10, t)
+        dr.rectangle([u - 3, v - 3, u + w + 5, v + 26], fill=(255, 255, 200), outline=col, width=2)
+        dr.text((u + 1, v), t, fill=col, font=F)
+    for u, v, t, *col in marks:
+        u, v, col = u * scale, v * scale, tuple(col[0]) if col else red
+        dr.ellipse([u - 7, v - 7, u + 7, v + 7], outline=col, width=3)
+        lab(u + 10, v - 10, t, col)
     for (p0, p1, t) in arrows:
         (u0, v0), (u1, v1) = [(x * scale, y * scale) for x, y in (p0, p1)]
         dr.line([(u0, v0), (u1, v1)], fill=red, width=3)

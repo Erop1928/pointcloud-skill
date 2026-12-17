@@ -18,6 +18,7 @@ the session's frames and keeps the edges (see the Creality Scan section).
 <skill>/scripts/crealityscan.py        Python: session clouds out of Creality Scan project folders
 <skill>/scripts/crealityfuse.py        Python: Creality Scan's own Fusion on a clone of a project (macOS)
 <skill>/scripts/clean.py              Python: remove the turntable, table and background from a session cloud
+<skill>/scripts/markers.py            Python: register Creality Scan sessions by the markers the scanner saw
 ```
 
 Build once (Rust ≥ 1.85; setup on a new machine: INSTALL.md): `cargo build --release` in `<skill>/pcl`. Run `pcl` with no
@@ -44,7 +45,12 @@ python <skill>/scripts/crealityscan.py export "My scan" OUT # OUT/<project>_s<i>
   the sessions in scan order. `export` takes each session's `result/Fused.ply` when the
   app has fused it (Fusion). A session the app has not fused, export fuses itself on
   macOS with Creality Scan installed: `crealityfuse.py` runs the app's scan library on an
-  APFS clone of the project (the owner's folder is only read), super detail on, the
+  APFS clone of the project (the owner's folder is only read). The skill is pinned to that
+  library's version 3.5.7: on first use it and the libraries it loads are copied out of the
+  app into `~/Library/Caches/pointcloud-skill/liborbbec_scan-3.5.7/` (207 MB) and that copy is
+  used from then on, so an app update cannot change the calls under the skill; with no copy
+  and another version in the app, index.txt names that version and export falls back to
+  model.ply (below). Fusion runs with super detail on, the
   library's default voxel capped at 0.06 mm but not below the finest voxel the library
   allows for the scan after cleaning: 0.09–0.1 mm while a whole turntable and background are
   left in, 0.04–0.05 mm for the same sessions after deleting them in the app. So before
@@ -194,6 +200,28 @@ python <skill>/scripts/crealityscan.py export "My scan" OUT # OUT/<project>_s<i>
      too: check such a scan with sections against the others before dropping it. The
      line does not catch a small scan of another object laid onto a large reference with
      a table or clutter in it: such a scan finds 20–45 % somewhere on it.
+   - **Creality Scan sessions the clouds do not register** (`WARNING` lines, sheet.png
+     wrong) are registered by their markers: export wrote `<project>_s<i>_markers.txt`
+     next to each session of a project with two or more. `python <skill>/scripts/markers.py
+     align OUT/mk s0.ply s1.ply ...` (`--ref` as in align) leaves out the table's markers,
+     finds groups of markers that sit alike in a session and the reference, takes the
+     group whose pose lands most of the cloud on the reference and writes `T{i}.txt`
+     (align's convention) and `report.txt`. Then `pcl apply s1.ply s1_m.ply --T
+     OUT/mk/T1.txt` for each session and `pcl align OUT s0.ply s1_m.ply ... --keep 1` for
+     sheet.png, judged as usual. On an egg the 18 markers on the part gave the library's
+     own marker pose to 0.0001 mm, fit 81 %. Markers only on anchors that stayed while the
+     part was turned give the anchors' pose, not the part's: on a cylinder and a power
+     supply the anchors' group fit 29.5 % and 33 %, and sheet.png showed two copies of the
+     part; so a group under 50 % is not taken. Two sides of a part that overlap little fall
+     under 50 % too (the right pose of the power supply: 37 %). Exit 2 refuses a session (no
+     group, the best under 50 %, or two that fit alike): open its `OUT/mk/markers_s<i>.png`
+     and the reference's (every marker numbered; grey the table's, green the group taken,
+     orange other groups, red the rest). Orange markers on the part are a group found but
+     not taken: name three of them, or any three stickers on the part seen in both, with
+     `--pick i:a,b,c=x,y,z` (session i's ids = the reference's). With stickers only on
+     anchors or the table, markers cannot register the part: stay with the clouds. Run
+     markers.py on the exported files (the `_markers.txt` sit next to them); a pass with an
+     anchor cut off keeps its frame, so the same `T{i}.txt` applies to it.
    - It registers every pass to `--ref` (default the first), then refines each pass
      against the UNION of all others for `--rounds` rounds, so the error is spread
      instead of piled on the pair that overlaps least.

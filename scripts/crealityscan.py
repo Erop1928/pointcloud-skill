@@ -20,7 +20,10 @@
                                                          candidates and the index says how to answer with
                                                          --plane s<i>=<id> (or none). A 4-view picture per
                                                          session and index.txt; --fused also copies
-                                                         the app's merged Mesh.ply
+                                                         the app's merged Mesh.ply. With two or more
+                                                         sessions, <project>_s<i>_markers.txt: the
+                                                         markers each session saw (crealityfuse.markers),
+                                                         for markers.py
 
 ROOT: $CREALITYSCAN_PROJECTS, else %LOCALAPPDATA%/Creality/CrealityScan/Projects (Windows),
 ~/Library/CrealityScan/Projects (macOS), else the first folder found holding
@@ -154,10 +157,10 @@ def cmd_export(proj, outdir, fused=False, sheet=True, planes=None):
     dsts = {i: os.path.join(outdir, f"{tag}_s{i}.ply") for i in range(len(ids))}
     # sessions the app has not fused are fused here, all in one call, when the app's library can run
     unfused = [i for i, sid in enumerate(ids) if not os.path.isfile(os.path.join(proj, sid, "result", "Fused.ply"))]
-    planes, done, refused = planes or {}, {}, False
+    planes, done, refused, exported = planes or {}, {}, False, []
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import crealityfuse
     if unfused:
-        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-        import crealityfuse
         if crealityfuse.available() is None:
             print(f"fusing {', '.join(f's{i}' for i in unfused)} with Creality Scan's library, 0.5-5 min each ...", flush=True)
         done = crealityfuse.fuse(proj, {ids[i]: dsts[i] for i in unfused},
@@ -204,8 +207,18 @@ def cmd_export(proj, outdir, fused=False, sheet=True, planes=None):
                          f"against 0.03-0.06 mm in Fused.ply")
             if not raw:
                 continue
+        exported.append(i)
         if sheet:
             _sheet(dst)
+    if len(ids) > 1 and exported:
+        # the markers each session saw, for markers.py when the clouds do not register
+        if crealityfuse.available() is None:
+            print(f"reading the markers of {', '.join(f's{i}' for i in exported)} with Creality Scan's library ...", flush=True)
+        got = crealityfuse.markers(proj, {ids[i]: dsts[i][:-4] + "_markers.txt" for i in exported})
+        for i in exported:
+            m = got[ids[i]]
+            lines.append(f"s{i}: {m['markers']} markers -> {m['path']}  (x y z nx ny nz r, mm, the session's frame; "
+                         f"line k from 0 = marker k)" if "markers" in m else f"s{i}: markers not read: {m['error']}")
     mesh = os.path.join(proj, data_dir, "result", "Mesh.ply") if data_dir else ""
     if fused and os.path.isfile(mesh):
         dst = os.path.join(outdir, f"{tag}_smerged_mesh.ply")
