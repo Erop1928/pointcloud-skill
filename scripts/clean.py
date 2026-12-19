@@ -681,11 +681,12 @@ def _label_spots(L, ids, box, cell=8, outside=False):
     return out
 
 
-def _draw_ids(im, proj, Xs, ls, vw, ids, font, outside=False):
-    """Write each id of `ids` large, on a box of its colour, on the part of `im` (a pcv.render
-    picture of the points Xs seen from `vw`, `proj` its projector) that shows the points labelled
-    `ls` == id; with `outside`, beside that part and joined to it by a line of its colour, so the
-    part stays visible. A part not seen in this view gets no id."""
+def _draw_ids(im, proj, Xs, ls, vw, ids, font, outside=False, colours=None):
+    """Write each id of `ids` large, on a box of its colour (`colours` {id: rgb}, else its colour
+    in _CAND_COLOURS), on the part of `im` (a pcv.render picture of the points Xs seen from `vw`,
+    `proj` its projector) that shows the points labelled `ls` == id; with `outside`, beside that
+    part and joined to it by a line of its colour, so the part stays visible. A part not seen in
+    this view gets no id."""
     import pcv
     from PIL import ImageDraw
     # which id each pixel shows: the same projection and nearest-point rule as pcv.render
@@ -702,7 +703,7 @@ def _draw_ids(im, proj, Xs, ls, vw, ids, font, outside=False):
     x0, y0, x1, y1 = dr.textbbox((0, 0), str(max(ids)), font=font, anchor="mm")  # the widest id, framed below
     box = (x1 - x0 + 16, y1 - y0 + 12)
     for i, ((u, w), end) in _label_spots(L.reshape(im.height, im.width), ids, box, outside=outside).items():
-        col = tuple(int(x) for x in _CAND_COLOURS[i % len(_CAND_COLOURS)])
+        col = colours[i] if colours else tuple(int(x) for x in _CAND_COLOURS[i % len(_CAND_COLOURS)])
         if end:
             dr.line([(u, w), end], fill=(0, 0, 0), width=7)
             dr.line([(u, w), end], fill=col, width=3)
@@ -807,11 +808,14 @@ def render_sheet(path, P, N, res):
             drawn.append((proj, vw))
         if before and objects:  # each view padded to the row's height: a flat side view gets room for the ids below it
             H = max(i.height for i in ims)
+            # an id in the colour its piece is drawn in: blue when the piece stays, orange when it goes
+            idc = {o["id"]: tuple(int(v) for v in pal[np.bincount(cls[res["object_of"] == o["id"]]).argmax()])
+                   for o in objects}
             for k, (proj, vw) in enumerate(drawn):
                 im = Image.new("RGB", (ims[k].width, H), "white")
                 im.paste(ims[k], (0, 0))
-                _draw_ids(im, proj, Xs, res["object_of"][mask][::step], vw, [o["id"] for o in objects], font,
-                          outside=True)
+                _draw_ids(im, proj, Xs, res["object_of"][mask][::step], vw, list(idc), font,
+                          outside=True, colours=idc)
                 ims[k] = im
         row = Image.new("RGB", (sum(i.width for i in ims), max(i.height for i in ims) + 22), "white")
         ImageDraw.Draw(row).text((8, 4), label, fill=(0, 0, 0))
