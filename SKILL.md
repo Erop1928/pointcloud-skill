@@ -63,7 +63,9 @@ python <skill>/scripts/crealityscan.py export "My scan" OUT # OUT/<project>_s<i>
   in the app. It finds the plane the object stands on and drops everything below it, a
   ~0.6 mm strip above it where the object touches it (the object's own bottom at the
   contact goes with the strip), and every piece not attached to the object; a marker
-  anchor touching the object stays. A cloud with no support plane loses only the small
+  anchor touching the object stays. The object is the piece nearest the middle of the
+  table's visible surface, so marker anchors at the turntable's rim go even when they are
+  larger than the part, and a part held on a stand the scanner does not see stays. A cloud with no support plane loses only the small
   pieces not attached to the object. Fusion
   takes 0.5–5 min per session on an M4 laptop (262 s for 5 100 frames), so give export
   minutes when several sessions need it. index.txt says it was fused here and at what

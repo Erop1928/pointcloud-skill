@@ -45,8 +45,10 @@ Method:
    SPECK_SHARE of the largest piece and not attached to it;
 2. drop everything below plane + h, h = upper tail of the plane's own residuals + one point spacing:
    that removes the turntable / table surface, the contact strip and all below;
-3. split what is left into connected pieces; keep the largest piece that stands on the plane plus
-   every piece touching it or hidden under it (feet, the marker anchor); streaks and the rest go.
+3. split what is left into connected pieces; keep the object - the piece nearest the middle of the
+   support's visible surface among the pieces of at least OBJECT_SHARE of the largest - plus every
+   piece touching it, hidden under it (feet, the marker anchor) or roofing it; streaks, marker
+   anchors at the turntable's rim and the rest go.
 """
 import os
 import sys
@@ -233,26 +235,29 @@ def components(X, r):
     return nc, lab[inv]
 
 
-def stands(low, top, base):
-    """A piece stands on the plane if its lowest point is in the lower quarter of its height above
-    `base`: an object on feet whose feet came out as separate pieces still qualifies, a streak
-    hanging in the air does not."""
-    return (low - base) <= 0.25 * (top - base)
+def middle_piece(U, lab, nc, mid, among=None):
+    """The object among the connected pieces `lab` (0..nc-1) of points with in-plane coordinates U:
+    the piece whose centroid lies nearest `mid`, the middle of the support's visible surface, among
+    the pieces (of `among`, all when None) of at least OBJECT_SHARE of the largest of them. Not
+    simply the largest piece: marker anchors at the rim of a turntable are larger than a small part;
+    and not only a piece standing on the plane: a part set on a stand the scanner does not see
+    hangs above it."""
+    size = np.bincount(lab, minlength=nc)
+    cen = np.stack([np.bincount(lab, U[:, 0], nc), np.bincount(lab, U[:, 1], nc)], 1) / np.maximum(size, 1)[:, None]
+    pool = np.arange(nc) if among is None else among
+    pool = pool[size[pool] >= OBJECT_SHARE * size[pool].max()]
+    return pool[np.argmin(np.linalg.norm(cen[pool] - mid, axis=1))]
 
 
 def beyond(Q, U, h, inside, tri, inl, band, v):
     """How far a support-like plane reaches beyond the object standing on it, on the coarse copy:
-    the area of its footprint outside the convex hull of the largest piece standing on it, over the
-    area of that hull."""
+    the area of its footprint outside the convex hull of the object over it (middle_piece() among
+    the pieces over its footprint), over the area of that hull."""
     up = np.flatnonzero(h > band)
     nc, lab = components(Q[up], 2 * v)
-    size = np.bincount(lab, minlength=nc)
-    low = np.full(nc, np.inf); np.minimum.at(low, lab, h[up])
-    top = np.full(nc, -np.inf); np.maximum.at(top, lab, h[up])
     ins = np.bincount(lab, weights=inside[up].astype(float), minlength=nc)
-    ok = stands(low, top, band) & (ins > 0)
-    order = np.argsort(-size)
-    k = next((k for k in order if ok[k]), order[0])
+    over = np.flatnonzero(ins > 0)
+    k = middle_piece(U[up], lab, nc, U[inl].mean(0), over if len(over) else None)
     Um = U[up[lab == k]]
     hull = ConvexHull(Um)
     ph = Delaunay(Um[hull.vertices])
@@ -281,6 +286,10 @@ BEYOND_OK, BEYOND_NOT = 0.25, 0.1
 #   streaks and table remnants 0.0015 at most in hand-cleaned clouds, 0.0023 in a fused one; the
 #   tip of a tool lying in its stand, 0.0062 and 4 links away, is kept by the hull test instead.
 SPECK_SHARE = 0.01
+# the object is looked for only among the pieces of at least this share of the largest one: streaks
+# near the middle do not compete with it. Measured: a camera module standing on its lens, 7.6 k
+# points, 0.14 of the largest marker anchor at the turntable's rim.
+OBJECT_SHARE = 0.1
 
 # classes of detect()'s `classes`
 KEPT, BELOW, STRIP, PIECES = 0, 1, 2, 3
@@ -489,23 +498,27 @@ def detect(P, N, plane=None):
     hl = h[ir]
     low = np.full(nc, np.inf); np.minimum.at(low, lab, hl)
     top = np.full(nc, -np.inf); np.maximum.at(top, lab, hl)
-    # the object: the largest piece standing on the plane
-    stand = stands(low, top, cut)
-    order = np.argsort(-size)
-    main = next((k for k in order if stand[k]), order[0])
-    keep_lab = np.zeros(nc, bool); keep_lab[main] = True
-    # pieces touching the object (within a few link radii) or under its roof inside its footprint
     a, b = plane_basis(n)
-    Xm = P[ir[lab == main]]
-    tri, _ = footprint(np.stack([(Xm - c) @ a, (Xm - c) @ b], 1), 5 * link)
+    U = np.stack([(P[ir] - c) @ a, (P[ir] - c) @ b], 1)
+    main = middle_piece(U, lab, nc, np.stack([(P[sel] - c) @ a, (P[sel] - c) @ b], 1).mean(0))
+    keep_lab = np.zeros(nc, bool); keep_lab[main] = True
+    # pieces touching the object (within a few link radii), under its roof inside its footprint, or
+    # a roof over it: covering it and starting above its middle (a board the scan shows apart from
+    # the lens it stands on)
+    Xm, Um = P[ir[lab == main]], U[lab == main]
+    tri, _ = footprint(Um, 5 * link)
     tm = cKDTree(Xm[:: max(1, len(Xm) // 400000)])
+    Um_s = Um[:: max(1, len(Um) // 2000)]
     attach_r = 3 * link
     for k in np.flatnonzero((size >= 10) & ~keep_lab):
-        Xk = P[ir[lab == k]]
+        Xk, Uk = P[ir[lab == k]], U[lab == k]
         dmin = tm.query(Xk[:: max(1, len(Xk) // 2000)], k=1)[0].min()
-        Uk = np.stack([(Xk - c) @ a, (Xk - c) @ b], 1)
         under = tri is not None and (tri.find_simplex(Uk) >= 0).mean() > 0.9 and top[k] <= top[main]
-        if dmin <= attach_r or under:
+        roof = False
+        if not under and low[k] > (low[main] + top[main]) / 2:
+            tk, _ = footprint(Uk, 5 * link)
+            roof = tk is not None and (tk.find_simplex(Um_s) >= 0).mean() > 0.9
+        if dmin <= attach_r or under or roof:
             keep_lab[k] = True
     keep = np.zeros(n_all, bool)
     keep[ir[keep_lab[lab]]] = True

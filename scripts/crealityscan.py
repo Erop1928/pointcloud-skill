@@ -335,6 +335,14 @@ if __name__ == "__main__":
     if a[0] == "list":
         cmd_list(a[1] if len(a) > 1 else ROOT)
     else:
+        # the cleaning runs inside the fusion process: without these it would fail there and the
+        # sessions would be fused with the table in, minutes before the sheet fails on the import
+        import importlib.util
+        missing = [m for m in ("numpy", "scipy", "PIL") if importlib.util.find_spec(m) is None]
+        if missing:
+            sys.exit(f"export needs numpy, scipy and Pillow in this Python ({sys.executable}), missing: "
+                     f"{', '.join(missing)}. pip install numpy scipy pillow, or run it with "
+                     f"uv run --with numpy --with scipy --with pillow python crealityscan.py ...")
         pl = {}
         for k, x in enumerate(a):
             if x == "--plane":  # s<i>=<id|none>
