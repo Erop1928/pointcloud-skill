@@ -36,6 +36,7 @@ scanner app keeps every session's cloud in its project folder: take them from th
 
 ```
 python <skill>/scripts/crealityscan.py list               # projects, sessions, result files, newest first
+python <skill>/scripts/crealityscan.py export "My scan" OUT --dry-run # the cleaning only, seconds: pictures, nothing fused
 python <skill>/scripts/crealityscan.py export "My scan" OUT # OUT/<project>_s<i>.ply + a 4-view sheet each
 ```
 
@@ -63,7 +64,9 @@ python <skill>/scripts/crealityscan.py export "My scan" OUT # OUT/<project>_s<i>
   in the app. It finds the plane the object stands on and drops everything below it, a
   ~0.6 mm strip above it where the object touches it (the object's own bottom at the
   contact goes with the strip), and every piece not attached to the object; a marker
-  anchor touching the object stays. A cloud with no support plane loses only the small
+  anchor touching the object stays. The object is the piece nearest the middle of the
+  table's visible surface, so marker anchors at the turntable's rim go even when they are
+  larger than the part, and a part held on a stand the scanner does not see stays. A cloud with no support plane loses only the small
   pieces not attached to the object. Fusion
   takes 0.5–5 min per session on an M4 laptop (262 s for 5 100 frames), so give export
   minutes when several sessions need it. index.txt says it was fused here and at what
@@ -74,19 +77,28 @@ python <skill>/scripts/crealityscan.py export "My scan" OUT # OUT/<project>_s<i>
   of the fused cloud not attached to it: the session's line says how many ("after
   fusion: ..."), and
   `<project>_s<i>_detached.png` shows them.
-  When the detector cannot tell which plane the object stands on, export fuses nothing,
-  exits with code 2 and index.txt has a REFUSED line with the reason for each such session
-  and `<project>_s<i>_planes.png`, the candidate planes with their ids: open the picture,
-  take the id of the plane directly under the object (the turntable disc, not the table
-  under it), or `none` if the session has no table, and run export again with
-  `--plane s<i>=<id>` (or `=none`) for every refused session. Accepted sessions are fused
-  in that second run.
+  Fusion takes minutes and a wrong cut shows only after it, so run `export --dry-run` first:
+  it runs only this cleaning, on the same cloud in the same way, so its ids are the ones the
+  real export uses, fuses and copies nothing, and writes for each session export would clean
+  `<project>_s<i>_clean.png` with the id of every candidate piece for the object drawn
+  beside it and joined to it by a line, or `<project>_s<i>_planes.png` where the detector
+  cannot tell which plane the object stands on (its line in index.txt is REFUSED, with the
+  reason; the other sessions are still cleaned and drawn; exit code 2). Open every picture
+  and decide, as the agent: for a refusal take the id of the plane directly under the
+  object (the turntable disc, not the table under it), or `none` if the session has no
+  table, and pass `--plane s<i>=<id>` (or `=none`); when `_clean.png` kept the wrong piece
+  (a marker anchor instead of the part), pass `--object s<i>=<id>`, the id joined to the
+  right piece in the "before" views. Repeat the dry run with those choices until every
+  picture is right, then run export without `--dry-run` with the same choices; without
+  `--dry-run` a refusal or an id the session does not have (a FAILED line) still stops the
+  run before any fusion.
   The detector cuts only by a plane that has almost nothing under it and reaches well
   beyond what stands on it; a base or ledge of the part that looks like a table from above
   leads to a refusal, and the answer is then the table's id, never the part's. A turntable
   almost entirely covered by a large part may be left in ("cleaning: nothing to remove" or
   "no support plane found").
-  When `_clean.png` shows a wrong cut or the table left in, clean that session in the app
+  When `_clean.png` shows a wrong cut that `--plane` and `--object` cannot fix (the table
+  left in, the part cut), clean that session in the app
   by hand AND press Fusion there, then export again: export copies app-fused sessions as
   they are, while a session the app has not fused is cleaned again by the detector. When the scan's minimum still held the voxel
   above 0.06 mm after the cleaning, the line says so: relay it to the owner. Where fusion is unavailable or fails, export copies the raw

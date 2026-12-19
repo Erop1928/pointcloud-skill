@@ -2,12 +2,18 @@ r"""Fuse Creality Scan sessions with the app's own library, without its window (
 
     import crealityfuse
     crealityfuse.available()                    None when fusion can run here, else the reason
-    crealityfuse.fuse(PROJECT, {SID: DST, ...}, planes={SID: ID|"none"})
+    crealityfuse.fuse(PROJECT, {SID: DST, ...}, planes={SID: ID|"none"}, objects={SID: ID})
                                                 fuse the sessions SID of PROJECT (folder names
                                                 from project.obp), copy each Fused.ply to its
                                                 DST; returns {SID: result}; `planes` is the
                                                 support plane chosen for a session after a
-                                                refusal (clean.detect's plane argument)
+                                                refusal, `objects` the piece taken as the object
+                                                instead of the automatic one (clean.detect's
+                                                plane and obj arguments)
+    crealityfuse.preview(PROJECT, {SID: DST, ...}, planes=None, objects=None)
+                                                only the cleaning that fuse() does first, nothing
+                                                fused; returns {SID: the session's "clean" result
+                                                of fuse(), or {"refused", "png"}}
     crealityfuse.markers(PROJECT, {SID: DST, ...})
                                                 write the markers the scanner saw in each session
                                                 SID to its DST, one per line: x y z nx ny nz r
@@ -32,8 +38,7 @@ in its own package folder, transparently).
 
 Windows differences: no copy-on-write, so instead of the whole project only the requested
 session folders, the data_dir and the top-level files are copied, and the copy's project.obp
-lists only those sessions (1-2 GB a session, seconds on an SSD). The children run with -E,
-not -I, which would hide the user site-packages holding numpy and scipy. A message struct
+lists only those sessions (1-2 GB a session, seconds on an SSD). A message struct
 handed to a listener arrives as a pointer (x64 passes a 16-byte struct by reference). The
 child ends with TerminateProcess, since os._exit still runs the DLLs' detach code, where the
 library crashes. Each child gets a fresh fps folder: with fps.obconfig already in it, the
@@ -48,10 +53,10 @@ cleans the requested sessions (scipy and numpy needed, see clean.py): it deletes
 turntable / table, the contact strip and what is not attached to the object from each
 session's raw cloud through the library, as the app's eraser does; the edit is written to
 the clone when the child destroys the session, so fusion runs in the second child after a
-fresh import, and only if no session was refused (below). That child reads each session's
-raw cloud size right after the import and fuses the sessions one after another; fuse()
-compares the size with the cleaning's result, so `clean` says only what the fused cloud
-really went through.
+fresh import, and only if no session was refused or given an id it does not have (below).
+That child reads each session's raw cloud size right after the import and fuses the sessions
+one after another; fuse() compares the size with the cleaning's result, so `clean` says only
+what the fused cloud really went through.
 Every Fused.ply is copied to its DST, then the clone is removed: also when fuse() raises
 or the caller gets SIGTERM or Ctrl-C while it runs (the child is killed first). A SIGKILL
 of the caller leaves the clone and the child behind. The owner's project folder is only
@@ -68,15 +73,17 @@ voxel requested, mm), `wanted_voxel` (the voxel without the scan's minimum),
 library asked to change the voxel during fusion and the change was accepted; or `error`
 when the session was not fused; and `clean`: {"removed": 0} when there was nothing to
 delete, else `removed` plus clean.detect's summary (points, kept, below, strip, pieces,
-layer_mm, plane_d_mm) and `png`, the before/after picture, copied next to the Fused.ply as
+layer_mm, plane_d_mm, object: the id of the piece taken as the object, object_count: how many
+candidates there were) and `png`, the before/after picture, copied next to the Fused.ply as
 DST without ".ply" + "_clean.png" (`png_error` instead when that copy failed); or
-{"error": ...} when the cleaning failed or its edit did not reach the clone: the session
-is then fused as it was, or as the clone holds it when the error says the state is unknown.
+{"error": ...} when the cleaning failed or its edit did not reach the clone: the session is
+then fused as it was, or as the clone holds it when the error says the state is unknown.
 When clean.detect refuses a session (it cannot tell which plane the object stands on) and
-`planes` has no choice for it, nothing is fused: every session's result is then {"refused":
-reason, "png": the candidate planes' picture, copied to DST without ".ply" + "_planes.png"}
-for a refused session and {"waiting": True} for the others; the caller picks a plane from
-the picture and calls again with `planes`.
+`planes` has no choice for it, or `planes` or `objects` gives a session an id it does not
+have, nothing is fused: every session's result is then {"refused": reason, "png": the
+candidate planes' picture, copied to DST without ".ply" + "_planes.png"} for a refused
+session, {"bad_choice": reason} for a wrong id and {"waiting": True} for the others; the
+caller fixes its choices and calls again.
 
 markers() clones the project the same way and runs one child, "markers", which imports the
 clone and reads each session's markers with obscan_scan_get_markers (centres and normals as
@@ -343,7 +350,7 @@ def markers(proj, dests):
         return out
 
 
-def fuse(proj, dests, planes=None):
+def fuse(proj, dests, planes=None, objects=None):
     """Fuse the sessions {session id: dst} of project folder `proj`; see the module docstring."""
     why = available()
     if why:
@@ -352,17 +359,16 @@ def fuse(proj, dests, planes=None):
         if err:
             return {sid: {"error": err} for sid in dests}
         sids = list(dests)
-        with open(os.path.join(tmp, "planes.json"), "w", encoding="utf-8") as f:
-            json.dump(planes or {}, f)
-        cleaned, crc = _child("clean", clone, tmp, sids)
-        if any("refused" in c for c in cleaned.values() if isinstance(c, dict)):
-            return {sid: _refusal(cleaned.get(sid), dst) for sid, dst in dests.items()}
+        cleaned, crc = _clean_child(clone, tmp, sids, planes, objects)
+        cleaned = {sid: cleaned.get(sid) or {"error": cleaned.get("error") or f"the cleaning process exited with code {crc}"}
+                   for sid in sids}
+        if any("refused" in c or "bad_choice" in c for c in cleaned.values()):
+            return {sid: _refusal(cleaned[sid], dst) for sid, dst in dests.items()}
         fused, frc = _child("fuse", clone, tmp, sids)
         out = {}
         for sid, dst in dests.items():
             r = fused.get(sid) or {"error": fused.get("error") or f"the fusion process exited with code {frc}"}
-            c = cleaned.get(sid) or {"error": cleaned.get("error") or f"the cleaning process exited with code {crc}"}
-            c = _verified(c, r.pop("raw_points", None), crc)
+            c = _verified(cleaned[sid], r.pop("raw_points", None), crc)
             png = c.pop("png", None)
             if "fused" in r:
                 try:
@@ -370,24 +376,69 @@ def fuse(proj, dests, planes=None):
                     r["path"] = dst
                 except OSError as e:
                     r = {"error": f"copying the fused file failed: {e}"}
-                if png and "path" in r:
-                    try:
-                        c["png"] = dst[:-4] + "_clean.png"
-                        shutil.copyfile(png, c["png"])
-                    except OSError as e:
-                        c.pop("png")
-                        c["png_error"] = f"copying the picture failed: {e}"
+                if "path" in r:
+                    _copy_picture(c, png, dst)
             r["clean"] = c
             out[sid] = r
         return out
 
 
+def preview(proj, dests, planes=None, objects=None):
+    """Only the cleaning of the sessions {session id: dst} of project folder `proj`, the one fuse()
+    does first, on the clone, nothing fused: {session id: its cleaning result} as in fuse()'s
+    `clean`, or {"error": ...}, or {"refused": reason, "png": ...} where clean.detect cannot choose
+    the plane, or {"bad_choice": reason} for an id the session does not have; the picture is
+    copied to DST without ".ply" + "_clean.png" (or "_planes.png")."""
+    why = available()
+    if why:
+        return {sid: {"error": why} for sid in dests}
+    with _cloned(proj, dests) as (tmp, clone, err):
+        if err:
+            return {sid: {"error": err} for sid in dests}
+        cleaned, crc = _clean_child(clone, tmp, list(dests), planes, objects)
+        out = {}
+        for sid, dst in dests.items():
+            c = cleaned.get(sid) or {"error": cleaned.get("error") or f"the cleaning process exited with code {crc}"}
+            if "refused" in c:
+                c = _refusal(c, dst)
+            else:
+                _copy_picture(c, c.pop("png", None), dst)
+            out[sid] = c
+        return out
+
+
+def _clean_child(clone, tmp, sids, planes, objects):
+    """Run the "clean" child on the clone with the agent's choices (clean.detect's plane and obj per
+    session); its results and exit code."""
+    with open(os.path.join(tmp, "choices.json"), "w", encoding="utf-8") as f:
+        json.dump({"planes": planes or {}, "objects": objects or {}}, f)
+    return _child("clean", clone, tmp, sids)
+
+
+def _copy_picture(c, png, dst):
+    """Copy the cleaning picture `png` (when there is one) to DST without ".ply" + "_clean.png" and
+    record that in the cleaning result `c` as "png"; "png_error" instead when the copy failed."""
+    if not png:
+        return
+    try:
+        c["png"] = dst[:-4] + "_clean.png"
+        shutil.copyfile(png, c["png"])
+    except OSError as e:
+        c.pop("png")
+        c["png_error"] = f"copying the picture failed: {e}"
+
+
 def _refusal(c, dst):
-    if not c or "refused" not in c:
-        return {"waiting": True}
-    png = dst[:-4] + "_planes.png"
-    shutil.copyfile(c["png"], png)
-    return {"refused": c["refused"], "png": png}
+    """What fuse() returns for a session when it stops before fusion, from its cleaning result `c`:
+    the refusal with its picture copied to DST without ".ply" + "_planes.png", the id it does not
+    have, or waiting for the other sessions."""
+    if "refused" in c:
+        png = dst[:-4] + "_planes.png"
+        shutil.copyfile(c["png"], png)
+        return {"refused": c["refused"], "png": png}
+    if "bad_choice" in c:
+        return {"bad_choice": c["bad_choice"]}
+    return {"waiting": True}
 
 
 def _verified(c, raw_points, crc):
@@ -402,14 +453,24 @@ def _verified(c, raw_points, crc):
     return {"error": f"the clone has {raw_points} points, expected {c['kept']}: cleaning state unknown"}
 
 
+# -E, not -I: -I also hides the user site-packages, where pip puts numpy and scipy when the
+# Python's own are read-only (Apple's Command Line Tools Python, Windows)
+CHILD_FLAGS = ["-E"]
+
+
+def missing_modules():
+    """Which of numpy, scipy and Pillow, needed by the cleaning in the "clean" child, this Python
+    does not find when started as the children are."""
+    code = "import importlib.util as u; print(*(m for m in ('numpy', 'scipy', 'PIL') if u.find_spec(m) is None))"
+    return subprocess.run([sys.executable, *CHILD_FLAGS, "-c", code], capture_output=True, text=True).stdout.split()
+
+
 def _child(mode, clone, tmp, sids):
     """Run this file as a child on the clone (mode "clean", "fuse" or "markers"); its results and
     exit code."""
     res_path = os.path.join(tmp, f"{mode}.json")
     with open(os.path.join(tmp, f"{mode}.log"), "wb") as log:
-        # -I drops the user site-packages, where numpy and scipy usually are on Windows: -E there
-        flags = ["-E"] if WIN else ["-I"]
-        rc = subprocess.run([sys.executable, *flags, os.path.abspath(__file__), mode, clone, res_path] + sids,
+        rc = subprocess.run([sys.executable, *CHILD_FLAGS, os.path.abspath(__file__), mode, clone, res_path] + sids,
                             stdout=log, stderr=subprocess.STDOUT, cwd=tmp).returncode
     res = {}
     if os.path.isfile(res_path):
@@ -664,11 +725,12 @@ def _session_markers(lib, scan, sid, env):
                          N[4 * k], N[4 * k + 1], N[4 * k + 2], R[k] * 1000.0] for k in range(m.num)]}
 
 
-def _clean_session(lib, scan, sid, env, planes):
+def _clean_session(lib, scan, sid, env, planes, objects):
     """Delete the support and what is not on it from the session's raw cloud (clean.detect); the
     edit reaches the session's files when the session is destroyed. Returns the summary and the
     picture's path, or {"removed": 0} when there is nothing to delete, or {"refused": reason,
-    "png": the candidate planes' picture} when clean.detect cannot choose the plane."""
+    "png": the candidate planes' picture} when clean.detect cannot choose the plane, or
+    {"bad_choice": reason} when the plane or object id chosen for the session is not one it has."""
     import numpy as np
     import clean
     pc = _raw_points(lib, scan)
@@ -677,7 +739,10 @@ def _clean_session(lib, scan, sid, env, planes):
     # the library works in metres; float64 as clean.py's own reading of model.ply: in float32 the
     # same session can get another decision (a refusal became "nothing to clean")
     P, N = pts[:, :3].astype(np.float64) * 1000.0, nrm[:, :3].astype(np.float64)
-    res = clean.detect(P, N, plane=planes.get(sid))
+    try:
+        res = clean.detect(P, N, plane=planes.get(sid), obj=objects.get(sid))
+    except clean.BadChoice as e:
+        return {"bad_choice": str(e)}
     if res is not None and "refused" in res:
         png = os.path.join(env.work, f"{sid}_planes.png")
         clean.render_candidates(P, N, res, png)
@@ -770,16 +835,15 @@ def _run(proj, res_path, sids, per_session, on_process=None):
 
 
 if __name__ == "__main__":
-    # child process of fuse() and markers(): clean|fuse|markers PROJECT (the clone) RESULT_JSON SESSION_ID...
+    # child process of fuse(), preview() and markers(): clean|fuse|markers PROJECT (the clone) RESULT_JSON SESSION_ID...
     mode, proj, res_path, sids = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4:]
     import faulthandler
     faulthandler.enable()  # a crash in the library leaves the Python stack in the child's log
-    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # clean.py, as -I drops the script's folder
     os.chdir(os.path.dirname(res_path))  # the library's device layer works in the current folder
     try:
         if mode == "clean":
-            with open(os.path.join(os.path.dirname(res_path), "planes.json"), encoding="utf-8") as f:
-                _run(proj, res_path, sids, functools.partial(_clean_session, planes=json.load(f)))
+            with open(os.path.join(os.path.dirname(res_path), "choices.json"), encoding="utf-8") as f:
+                _run(proj, res_path, sids, functools.partial(_clean_session, **json.load(f)))
         elif mode == "markers":
             _run(proj, res_path, sids, _session_markers)
         else:

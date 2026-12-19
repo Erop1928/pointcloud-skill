@@ -1,7 +1,7 @@
 """Creality Scan project folders -> per-session point clouds.
 
     python crealityscan.py list  [ROOT]                 every project, its sessions and result files
-    python crealityscan.py export PROJECT OUTDIR [--fused] [--no-sheet] [--plane s<i>=<id|none>]...
+    python crealityscan.py export PROJECT OUTDIR [--fused] [--no-sheet] [--plane s<i>=<id|none>]... [--object s<i>=<id>]... [--dry-run]
                                                          copy each session's cloud to OUTDIR as
                                                          <project>_s<i>.ply: Fused.ply if the app has
                                                          fused the session; else, on macOS or Windows with
@@ -14,13 +14,27 @@
                                                          background first (clean.py), <project>_s<i>_clean.png
                                                          shows what went; <project>_s<i>_detached.png,
                                                          the small pieces of the fused cloud not
-                                                         attached to the object; when the detector cannot
-                                                         tell which plane the object stands on, nothing
-                                                         is fused, <project>_s<i>_planes.png numbers the
+                                                         attached to the object; when a --plane or
+                                                         --object id is not one the session has, nothing
+                                                         is fused; when the detector cannot tell which
+                                                         plane the object stands on, nothing is fused,
+                                                         <project>_s<i>_planes.png numbers the
                                                          candidates and the index says how to answer with
-                                                         --plane s<i>=<id> (or none). A 4-view picture per
+                                                         --plane s<i>=<id> (or none). The piece kept as
+                                                         the object is the one nearest the middle of the
+                                                         table; if <project>_s<i>_clean.png kept the wrong
+                                                         one, --object s<i>=<id>, the id joined to the
+                                                         piece there, takes another. A 4-view picture per
                                                          session and index.txt; --fused also copies
-                                                         the app's merged Mesh.ply. With two or more
+                                                         the app's merged Mesh.ply. --dry-run: only the
+                                                         cleaning of the sessions export would clean
+                                                         itself, on the same cloud in the same way, in
+                                                         seconds: <project>_s<i>_clean.png (or _planes.png
+                                                         for a refused session) and index.txt say what
+                                                         it would cut and keep; nothing is fused or
+                                                         copied, a refusal does not stop the other
+                                                         sessions, exit code 2 if a session refused
+                                                         or its cleaning failed. With two or more
                                                          sessions, <project>_s<i>_markers.txt: the
                                                          markers each session saw (crealityfuse.markers),
                                                          for markers.py
@@ -147,7 +161,7 @@ def cmd_list(root):
                   f"{time.strftime('%m-%d %H:%M', time.localtime(os.path.getmtime(p)))}  [{' '.join(props)}]")
 
 
-def cmd_export(proj, outdir, fused=False, sheet=True, planes=None):
+def cmd_export(proj, outdir, fused=False, sheet=True, planes=None, objects=None, dry_run=False):
     if not os.path.isfile(os.path.join(proj, "project.obp")):
         proj = os.path.join(ROOT, proj)
     tag = os.path.basename(os.path.normpath(proj)).replace(" ", "_").replace("+", "_")
@@ -157,19 +171,23 @@ def cmd_export(proj, outdir, fused=False, sheet=True, planes=None):
     dsts = {i: os.path.join(outdir, f"{tag}_s{i}.ply") for i in range(len(ids))}
     # sessions the app has not fused are fused here, all in one call, when the app's library can run
     unfused = [i for i, sid in enumerate(ids) if not os.path.isfile(os.path.join(proj, sid, "result", "Fused.ply"))]
-    planes, done, refused, exported = planes or {}, {}, False, []
+    planes, objects, done, refused, exported = planes or {}, objects or {}, {}, False, []
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
     import crealityfuse
+    if dry_run:
+        return _dry_run(proj, outdir, tag, ids, dsts, unfused, planes, objects, lines)
     if unfused:
         if crealityfuse.available() is None:
             print(f"fusing {', '.join(f's{i}' for i in unfused)} with Creality Scan's library, 0.5-5 min each ...", flush=True)
         done = crealityfuse.fuse(proj, {ids[i]: dsts[i] for i in unfused},
-                                 {ids[i]: planes[i] for i in unfused if i in planes})
-        if any("refused" in r or "waiting" in r for r in done.values()):
+                                 {ids[i]: planes[i] for i in unfused if i in planes},
+                                 {ids[i]: objects[i] for i in unfused if i in objects})
+        if any("refused" in r or "bad_choice" in r or "waiting" in r for r in done.values()):
             for i in unfused:
                 r = done[ids[i]]
                 lines.append(_refused_text(i, r["refused"], r["png"]) if "refused" in r
-                             else f"s{i}: not fused: waiting for the planes of the refused sessions")
+                             else _bad_choice_text(i, r["bad_choice"]) if "bad_choice" in r
+                             else f"s{i}: not fused: waiting for the REFUSED and FAILED sessions")
             return _finish(outdir, tag, lines, True)
     for i, sid in enumerate(ids):
         rd, dst, r = os.path.join(proj, sid, "result"), dsts[i], done.get(sid)
@@ -188,18 +206,19 @@ def cmd_export(proj, outdir, fused=False, sheet=True, planes=None):
             voxel = f": {v} requested, then changed by the library itself" if r.get("library_changed_voxel") else f" at {v}"
             lines.append(f"s{i} fused here by Creality Scan's library{voxel} (super detail on, library default "
                          f"{r['default_voxel']:.4f} mm, {r['seconds']:.0f} s) -> {dst}  (session {sid})")
-            lines.append(f"s{i}: {_clean_text(c, 'the raw cloud', ' before fusion')}; {_detached_text(_drop_detached(dst))}")
+            lines.append(f"s{i}: {_clean_text(i, c, 'the raw cloud', ' before fusion')}; {_detached_text(_drop_detached(dst))}")
         else:
             # the raw scan cloud, cleaned like the fused ones, and a request for the app's Fusion
             raw = os.path.isfile(os.path.join(rd, "model.ply"))
             if raw:
-                c = _clean_raw(os.path.join(rd, "model.ply"), dst, planes.get(i))
-                if "refused" in c:
-                    lines.append(_refused_text(i, c["refused"], c["png"]))
+                c = _clean_raw(os.path.join(rd, "model.ply"), dst, planes.get(i), objects.get(i))
+                if "refused" in c or "bad_choice" in c:
+                    lines.append(_refused_text(i, c["refused"], c["png"]) if "refused" in c
+                                 else _bad_choice_text(i, c["bad_choice"]))
                     refused = True
                     continue
                 lines.append(f"s{i} model.ply -> {dst}  (session {sid})")
-                lines.append(f"s{i}: {_clean_text(c, 'model.ply', '')}")
+                lines.append(f"s{i}: {_clean_text(i, c, 'model.ply', '')}")
             else:
                 lines.append(f"s{i}: no Fused.ply or model.ply  (session {sid})")
             lines.append(f"s{i}: NOT FUSED ({r['error']}). Press Fusion on scan {i + 1} of {len(ids)} of {tag} "
@@ -229,6 +248,51 @@ def cmd_export(proj, outdir, fused=False, sheet=True, planes=None):
     _finish(outdir, tag, lines, refused)
 
 
+def _dry_run(proj, outdir, tag, ids, dsts, unfused, planes, objects, lines):
+    """export --dry-run: the cleaning of the sessions export would clean itself, nothing fused or
+    copied. Through the library on the clone when it can run (the cloud export cleans before
+    fusion), else on model.ply like the fallback of export. A refused session does not stop the
+    others."""
+    import crealityfuse
+    got = {}
+    if unfused and crealityfuse.available() is None:
+        print(f"cleaning {', '.join(f's{i}' for i in unfused)} with Creality Scan's library, nothing is fused ...", flush=True)
+        got = crealityfuse.preview(proj, {ids[i]: dsts[i] for i in unfused},
+                                   {ids[i]: planes[i] for i in unfused if i in planes},
+                                   {ids[i]: objects[i] for i in unfused if i in objects})
+    refused = False
+    for i, sid in enumerate(ids):
+        if i not in unfused:
+            lines.append(f"s{i}: the app has fused it (Fused.ply): export copies it as is  (session {sid})")
+            continue
+        raw = os.path.join(proj, sid, "result", "model.ply")
+        if sid in got:
+            c, cloud, when = got[sid], "the raw cloud", " before fusion"
+        elif os.path.isfile(raw):
+            c, cloud, when = _clean_raw(raw, dsts[i], planes.get(i), objects.get(i)), "model.ply", ""
+            if os.path.isfile(dsts[i]):
+                os.remove(dsts[i])
+        else:
+            lines.append(f"s{i}: no Fused.ply or model.ply  (session {sid})")
+            continue
+        if "refused" in c:
+            lines.append(_refused_text(i, c["refused"], c["png"], again="run the dry run again"))
+            refused = True
+        elif "bad_choice" in c:
+            lines.append(_bad_choice_text(i, c["bad_choice"]))
+            refused = True
+        elif "error" in c:
+            lines.append(f"s{i}: cleaning FAILED: {c['error']}; export does not stop on this, it takes the "
+                         f"session uncleaned  (session {sid})")
+            refused = True
+        else:
+            lines.append(f"s{i}: {_clean_text(i, c, cloud, when)}  (session {sid})")
+    lines.append("dry run: nothing was fused and no cloud was copied. Look at every picture; after any new "
+                 "--plane s<i>=<id> or --object s<i>=<id>, run the dry run again with all of them until every "
+                 "picture is right, then run export without --dry-run with exactly the same --plane and --object.")
+    _finish(outdir, tag, lines, refused)
+
+
 def _finish(outdir, tag, lines, refused):
     open(os.path.join(outdir, f"{tag}_index.txt"), "w", encoding="utf-8").write("\n".join(lines) + "\n")
     print("\n".join(lines))
@@ -236,22 +300,30 @@ def _finish(outdir, tag, lines, refused):
         sys.exit(2)
 
 
-def _refused_text(i, reason, png):
-    return (f"s{i}: cleaning REFUSED, nothing was cut: {reason}. Picture {png}: look at it and export again with "
+def _bad_choice_text(i, reason):
+    return (f"s{i}: cleaning FAILED, nothing was fused: {reason}. Take the id drawn on the session's picture "
+            f"of the dry run and run the dry run again")
+
+
+def _refused_text(i, reason, png, again="export again"):
+    return (f"s{i}: cleaning REFUSED, nothing was cut: {reason}. Picture {png}: look at it and {again} with "
             f"--plane s{i}=<id of the turntable or table surface itself, not a face or base of the part; "
             f"with both in view, the turntable> "
             f"or --plane s{i}=none")
 
 
-def _clean_raw(src, dst, plane=None):
+def _clean_raw(src, dst, plane=None, obj=None):
     """Copy the raw cloud `src` to `dst` without the turntable and background (clean.py), as the
     cleaning of crealityfuse.fuse reports it: {"removed": ...}, or {"error": ...} with a plain copy, or
-    {"refused": reason, "png": the candidate planes' picture} with no copy made."""
+    {"refused": reason, "png": the candidate planes' picture} or {"bad_choice": reason} (`plane` or
+    `obj` is not an id the cloud has) with no copy made."""
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import clean
+    png = dst[:-4] + "_clean.png"
     try:
-        import clean
-        png = dst[:-4] + "_clean.png"
-        s = clean.clean_file(src, dst, render=png, plane=plane)
+        s = clean.clean_file(src, dst, render=png, plane=plane, obj=obj)
+    except clean.BadChoice as e:
+        return {"bad_choice": str(e)}
     except Exception as e:
         shutil.copyfile(src, dst)
         return {"error": f"{type(e).__name__}: {e}"}
@@ -265,8 +337,8 @@ def _clean_raw(src, dst, plane=None):
     return {"removed": s["points"] - s["kept"], "png": png, **s}
 
 
-def _clean_text(c, cloud, when):
-    """The index line of a session's cleaning; `cloud` names what was cleaned, `when` is appended to it."""
+def _clean_text(i, c, cloud, when):
+    """The index line of session `i`'s cleaning; `cloud` names what was cleaned, `when` is appended to it."""
     if "error" in c:
         return f"cleaning FAILED, check the sheet for the turntable and background: {c['error']}"
     if not c["removed"]:
@@ -277,7 +349,9 @@ def _clean_text(c, cloud, when):
                 f"pieces not attached to the object; a turntable or table, if any, is still in, {pic}")
     return (f"cleaned: removed {c['removed']} of {cloud}'s {c['points']} points{when} "
             f"({c['below']} below the support plane, {c['strip']} within {c['layer_mm']:.2f} mm above the plane "
-            f"(the turntable surface and the object's contact), {c['pieces']} not attached to the object), {pic}")
+            f"(the turntable surface and the object's contact), {c['pieces']} not attached to the object), {pic}; "
+            f"the piece kept as the object is {c['object']} of {c['object_count']} (ids on the picture): "
+            f"--object s{i}=<id> takes another")
 
 
 def _drop_detached(dst):
@@ -335,9 +409,22 @@ if __name__ == "__main__":
     if a[0] == "list":
         cmd_list(a[1] if len(a) > 1 else ROOT)
     else:
-        pl = {}
+        # the cleaning runs in a child process started as crealityfuse starts it: checked the same way,
+        # so a missing module stops export here instead of failing every session's cleaning
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        import crealityfuse
+        missing = crealityfuse.missing_modules()
+        if missing:
+            sys.exit(f"export needs numpy, scipy and Pillow in this Python ({sys.executable}, without PYTHONPATH), "
+                     f"missing: {', '.join(missing)}. pip install numpy scipy pillow, or run it with "
+                     f"uv run --with numpy --with scipy --with pillow python crealityscan.py ...")
+        pl, ob = {}, {}
         for k, x in enumerate(a):
             if x == "--plane":  # s<i>=<id|none>
                 i, _, v = a[k + 1].partition("=")
                 pl[int(i.lstrip("s"))] = v if v == "none" else int(v)
-        cmd_export(a[1], a[2], fused="--fused" in a, sheet="--no-sheet" not in a, planes=pl)
+            elif x == "--object":  # s<i>=<id>
+                i, _, v = a[k + 1].partition("=")
+                ob[int(i.lstrip("s"))] = int(v)
+        cmd_export(a[1], a[2], fused="--fused" in a, sheet="--no-sheet" not in a, planes=pl, objects=ob,
+                   dry_run="--dry-run" in a)
