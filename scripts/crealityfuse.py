@@ -2,12 +2,14 @@ r"""Fuse Creality Scan sessions with the app's own library, without its window (
 
     import crealityfuse
     crealityfuse.available()                    None when fusion can run here, else the reason
-    crealityfuse.fuse(PROJECT, {SID: DST, ...}, planes={SID: ID|"none"})
+    crealityfuse.fuse(PROJECT, {SID: DST, ...}, planes={SID: ID|"none"}, objects={SID: ID})
                                                 fuse the sessions SID of PROJECT (folder names
                                                 from project.obp), copy each Fused.ply to its
                                                 DST; returns {SID: result}; `planes` is the
                                                 support plane chosen for a session after a
-                                                refusal (clean.detect's plane argument)
+                                                refusal, `objects` the piece taken as the object
+                                                instead of the automatic one (clean.detect's
+                                                plane and obj arguments)
     crealityfuse.markers(PROJECT, {SID: DST, ...})
                                                 write the markers the scanner saw in each session
                                                 SID to its DST, one per line: x y z nx ny nz r
@@ -68,7 +70,8 @@ voxel requested, mm), `wanted_voxel` (the voxel without the scan's minimum),
 library asked to change the voxel during fusion and the change was accepted; or `error`
 when the session was not fused; and `clean`: {"removed": 0} when there was nothing to
 delete, else `removed` plus clean.detect's summary (points, kept, below, strip, pieces,
-layer_mm, plane_d_mm) and `png`, the before/after picture, copied next to the Fused.ply as
+layer_mm, plane_d_mm, object: the id of the piece taken as the object, object_count: how many
+candidates there were) and `png`, the before/after picture, copied next to the Fused.ply as
 DST without ".ply" + "_clean.png" (`png_error` instead when that copy failed); or
 {"error": ...} when the cleaning failed or its edit did not reach the clone: the session
 is then fused as it was, or as the clone holds it when the error says the state is unknown.
@@ -343,7 +346,7 @@ def markers(proj, dests):
         return out
 
 
-def fuse(proj, dests, planes=None):
+def fuse(proj, dests, planes=None, objects=None):
     """Fuse the sessions {session id: dst} of project folder `proj`; see the module docstring."""
     why = available()
     if why:
@@ -352,8 +355,8 @@ def fuse(proj, dests, planes=None):
         if err:
             return {sid: {"error": err} for sid in dests}
         sids = list(dests)
-        with open(os.path.join(tmp, "planes.json"), "w", encoding="utf-8") as f:
-            json.dump(planes or {}, f)
+        with open(os.path.join(tmp, "choices.json"), "w", encoding="utf-8") as f:
+            json.dump({"planes": planes or {}, "objects": objects or {}}, f)
         cleaned, crc = _child("clean", clone, tmp, sids)
         if any("refused" in c for c in cleaned.values() if isinstance(c, dict)):
             return {sid: _refusal(cleaned.get(sid), dst) for sid, dst in dests.items()}
@@ -664,7 +667,7 @@ def _session_markers(lib, scan, sid, env):
                          N[4 * k], N[4 * k + 1], N[4 * k + 2], R[k] * 1000.0] for k in range(m.num)]}
 
 
-def _clean_session(lib, scan, sid, env, planes):
+def _clean_session(lib, scan, sid, env, planes, objects):
     """Delete the support and what is not on it from the session's raw cloud (clean.detect); the
     edit reaches the session's files when the session is destroyed. Returns the summary and the
     picture's path, or {"removed": 0} when there is nothing to delete, or {"refused": reason,
@@ -677,7 +680,7 @@ def _clean_session(lib, scan, sid, env, planes):
     # the library works in metres; float64 as clean.py's own reading of model.ply: in float32 the
     # same session can get another decision (a refusal became "nothing to clean")
     P, N = pts[:, :3].astype(np.float64) * 1000.0, nrm[:, :3].astype(np.float64)
-    res = clean.detect(P, N, plane=planes.get(sid))
+    res = clean.detect(P, N, plane=planes.get(sid), obj=objects.get(sid))
     if res is not None and "refused" in res:
         png = os.path.join(env.work, f"{sid}_planes.png")
         clean.render_candidates(P, N, res, png)
@@ -778,8 +781,8 @@ if __name__ == "__main__":
     os.chdir(os.path.dirname(res_path))  # the library's device layer works in the current folder
     try:
         if mode == "clean":
-            with open(os.path.join(os.path.dirname(res_path), "planes.json"), encoding="utf-8") as f:
-                _run(proj, res_path, sids, functools.partial(_clean_session, planes=json.load(f)))
+            with open(os.path.join(os.path.dirname(res_path), "choices.json"), encoding="utf-8") as f:
+                _run(proj, res_path, sids, functools.partial(_clean_session, **json.load(f)))
         elif mode == "markers":
             _run(proj, res_path, sids, _session_markers)
         else:

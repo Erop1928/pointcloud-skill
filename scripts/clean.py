@@ -1,14 +1,15 @@
 """Remove the turntable / table, the strip where the object touches it, and everything not attached
 to the object from one scan session cloud.
 
-    clean.py IN.ply OUT.ply [--render PNG] [--plane ID|none]
+    clean.py IN.ply OUT.ply [--render PNG] [--plane ID|none] [--object ID]
 
     import clean
     res = clean.detect(P, N)          P, N: N x 3 arrays (mm, unit normals); a dict to clean, a refusal
                                       {"refused", "candidates"}, or None when there is nothing to delete
     res = clean.detect(P, N, plane=3) cut along candidate 3 (ids from a refusal); plane="none": nothing
+    res = clean.detect(P, N, obj=2)   take candidate piece 2 as the object (ids from the picture)
     clean.render_candidates(P, N, res, PNG)   the refusal's picture: candidate planes with their ids
-    clean.clean_file(IN, OUT, render=None, plane=None)
+    clean.clean_file(IN, OUT, render=None, plane=None, obj=None)
     drop, k = clean.detached(P)       indices of the points in k pieces not attached to the object, on
                                       any cloud, raw or fused (step 3's rule without a plane, below)
     clean.drop_detached(PLY, render=None)   rewrite a PLY, cloud or mesh, without them
@@ -24,9 +25,12 @@ IN    a session cloud as crealityscan.py exports it: the raw model.ply (x y z in
 OUT   the kept points with every vertex property byte-for-byte as in IN, in IN's order (faces of a
       mesh are kept if all three corners are kept, re-indexed); `pcl` reads it like the input.
 --render PNG   one picture: the cloud before (removed parts coloured by the step that removed
-      them) and after, in the frame of the support plane, four views each; on a refusal, the
+      them) and after, in the frame of the support plane, four views each, the id of every
+      candidate piece for the object written on it in the "before" views; on a refusal, the
       candidate planes with their ids (render_candidates).
 --plane ID|none   cut along candidate ID without choosing, or delete nothing.
+--object ID   take candidate piece ID (step 3) as the object instead of the one the rule picks;
+      only where the cloud is cut along a plane.
 
 A cloud with no support plane loses only small pieces not attached to its largest piece (step 3
 without a plane); with none of those, OUT is a copy of IN.
@@ -46,7 +50,8 @@ Method:
 2. drop everything below plane + h, h = upper tail of the plane's own residuals + one point spacing:
    that removes the turntable / table surface, the contact strip and all below;
 3. split what is left into connected pieces; keep the object - the piece nearest the middle of the
-   support's visible surface among the pieces of at least OBJECT_SHARE of the largest - plus every
+   support's visible surface among the pieces of at least OBJECT_SHARE of the largest (the
+   candidates, numbered from 0 by size, largest first; --object picks one by that number) - plus every
    piece touching it, hidden under it (feet, the marker anchor) or roofing it; streaks, marker
    anchors at the turntable's rim and the rest go.
 """
@@ -235,18 +240,27 @@ def components(X, r):
     return nc, lab[inv]
 
 
-def middle_piece(U, lab, nc, mid, among=None):
-    """The object among the connected pieces `lab` (0..nc-1) of points with in-plane coordinates U:
-    the piece whose centroid lies nearest `mid`, the middle of the support's visible surface, among
-    the pieces (of `among`, all when None) of at least OBJECT_SHARE of the largest of them. Not
-    simply the largest piece: marker anchors at the rim of a turntable are larger than a small part;
-    and not only a piece standing on the plane: a part set on a stand the scanner does not see
-    hangs above it."""
+def object_pieces(U, lab, nc, mid, among=None):
+    """The candidates for the object among the connected pieces `lab` (0..nc-1) of points with
+    in-plane coordinates U: the pieces (of `among`, all when None) of at least OBJECT_SHARE of the
+    largest of them, as (their labels by size, largest first, equal sizes by label; the distance of
+    each one's centroid from `mid`, the middle of the support's visible surface). The position in
+    the first array is the candidate's id."""
     size = np.bincount(lab, minlength=nc)
     cen = np.stack([np.bincount(lab, U[:, 0], nc), np.bincount(lab, U[:, 1], nc)], 1) / np.maximum(size, 1)[:, None]
     pool = np.arange(nc) if among is None else among
     pool = pool[size[pool] >= OBJECT_SHARE * size[pool].max()]
-    return pool[np.argmin(np.linalg.norm(cen[pool] - mid, axis=1))]
+    pool = pool[np.argsort(-size[pool], kind="stable")]
+    return pool, np.linalg.norm(cen[pool] - mid, axis=1)
+
+
+def middle_piece(U, lab, nc, mid, among=None):
+    """The object among the connected pieces `lab` of points with in-plane coordinates U: the
+    candidate of object_pieces() whose centroid lies nearest `mid`. Not simply the largest piece:
+    marker anchors at the rim of a turntable are larger than a small part; and not only a piece
+    standing on the plane: a part set on a stand the scanner does not see hangs above it."""
+    pool, dist = object_pieces(U, lab, nc, mid, among)
+    return pool[np.argmin(dist)]
 
 
 def beyond(Q, U, h, inside, tri, inl, band, v):
@@ -434,21 +448,27 @@ def specks(P, cands, ctx):
     return _pieces_only(P, drop, cands) if len(drop) else None
 
 
-def detect(P, N, plane=None):
+def detect(P, N, plane=None, obj=None):
     """What to delete from the cloud P (N x 3, mm) with unit normals N (N x 3).
 
     plane=None: the support plane is chosen automatically, only in clear cases. Returns
       a dict to clean: `delete` (indices into P), `classes` (per point: KEPT, BELOW the plane, STRIP
         at the contact, PIECES not attached to the object), `normal` and `origin` of the plane
-        (normal on the air side), `plane` (its candidate id), `candidates`, `summary` (points, kept,
-        below, strip, pieces, layer_mm, plane_d_mm, plane);
+        (normal on the air side), `plane` (its candidate id), `candidates`, `object` (the id of the
+        candidate piece taken as the object), `objects` (per candidate piece, largest first: `id`,
+        `points`, `dist_mm` of its centroid from the middle of the support), `object_of` (per point:
+        its candidate piece id, -1 for a point in none), `summary` (points, kept, below, strip,
+        pieces, layer_mm, plane_d_mm, plane, object, object_count: how many candidates);
       a refusal: {"refused": one-line reason, "candidates": [...], "eps_mm", "delete": no indices};
         an agent picks a candidate id from render_candidates()'s picture, or "none";
       with no plane carrying the scene except faces that are clearly the object's own (a session
         cleaned by hand, or no table at all): specks() - a cleaning of small pieces not attached to
         the largest one (`plane` None, nothing below, no strip), or None when there are none.
     plane=<candidate id>: cut along that candidate, no choice. plane="none": delete nothing
-      (`delete` empty, `plane` "none")."""
+      (`delete` empty, `plane` "none").
+    obj=<id>: take candidate piece `id` as the object instead of the one nearest the middle of the
+      support (ValueError for an id that is not one of `objects`). It applies only where the cloud is
+      cut along a plane; a refusal, plane="none" and a cloud with no support plane ignore it."""
     n_all = len(P)
     if isinstance(plane, str):
         if plane != "none":
@@ -500,7 +520,15 @@ def detect(P, N, plane=None):
     top = np.full(nc, -np.inf); np.maximum.at(top, lab, hl)
     a, b = plane_basis(n)
     U = np.stack([(P[ir] - c) @ a, (P[ir] - c) @ b], 1)
-    main = middle_piece(U, lab, nc, np.stack([(P[sel] - c) @ a, (P[sel] - c) @ b], 1).mean(0))
+    pool, dist = object_pieces(U, lab, nc, np.stack([(P[sel] - c) @ a, (P[sel] - c) @ b], 1).mean(0))
+    if obj is None:
+        obj = int(np.argmin(dist))
+    elif not 0 <= obj < len(pool):
+        raise ValueError(f"no object {obj!r}: there are {len(pool)} candidates, 0..{len(pool) - 1}")
+    main = pool[obj]
+    rank = np.full(nc, -1); rank[pool] = np.arange(len(pool))
+    object_of = np.full(n_all, -1)
+    object_of[ir] = rank[lab]
     keep_lab = np.zeros(nc, bool); keep_lab[main] = True
     # pieces touching the object (within a few link radii), under its roof inside its footprint, or
     # a roof over it: covering it and starting above its middle (a board the scan shows apart from
@@ -526,10 +554,12 @@ def detect(P, N, plane=None):
     classes = np.full(n_all, PIECES, np.int8)
     classes[keep], classes[below], classes[strip] = KEPT, BELOW, STRIP
     return {"delete": np.flatnonzero(~keep), "classes": classes, "normal": n, "origin": c,
-            "plane": S["id"], "candidates": _public(cands),
+            "plane": S["id"], "candidates": _public(cands), "object": obj, "object_of": object_of,
+            "objects": [{"id": i, "points": int(size[k]), "dist_mm": float(dist[i])} for i, k in enumerate(pool)],
             "summary": {"points": n_all, "kept": int(keep.sum()), "below": int(below.sum()),
                         "strip": int(strip.sum()), "pieces": int((rest & ~keep).sum()),
-                        "layer_mm": cut, "plane_d_mm": float(n @ c), "plane": S["id"]}}
+                        "layer_mm": cut, "plane_d_mm": float(n @ c), "plane": S["id"], "object": obj,
+                        "object_count": len(pool)}}
 
 
 # ---------------------------------------------------------------- files and pictures
@@ -542,15 +572,15 @@ def normals_mm(V):
             np.stack([V["nx"], V["ny"], V["nz"]], 1).astype(np.float64))
 
 
-def clean_file(src, dst, render=None, plane=None):
-    """Write `src` without what detect(plane=plane) deletes to `dst` (a copy when nothing is deleted:
+def clean_file(src, dst, render=None, plane=None, obj=None):
+    """Write `src` without what detect(plane=plane, obj=obj) deletes to `dst` (a copy when nothing is deleted:
     no support plane and no loose pieces, a refusal, plane "none"). Returns the summary of detect(),
     None when detect() found nothing to delete, or on a refusal {"refused", "candidates", "points",
     "kept"} (kept == points).
     The picture to `render`: render_sheet() when it cleans, render_candidates() on a refusal."""
     head, V, F = read_ply(src)
     P, N = normals_mm(V)
-    res = detect(P, N, plane=plane)
+    res = detect(P, N, plane=plane, obj=obj)
     cleans = res is not None and "refused" not in res and res.get("plane") != "none"
     write_ply(dst, head, V, res["classes"] == KEPT if cleans else np.ones(len(V), bool), F)
     if res is not None and "refused" in res:
@@ -638,6 +668,31 @@ def _label_spots(L, ids, box=(76, 80), cell=8):
     return out
 
 
+def _draw_ids(im, proj, Xs, ls, vw, ids, font):
+    """Write each id of `ids` large, on a box of its colour, on the part of `im` (a pcv.render
+    picture of the points Xs seen from `vw`, `proj` its projector) that shows the points labelled
+    `ls` == id; a part not seen in this view gets no id."""
+    import pcv
+    from PIL import ImageDraw
+    # which id each pixel shows: the same projection and nearest-point rule as pcv.render
+    uv = proj(Xs).astype(int)
+    uv[:, 0] = np.clip(uv[:, 0], 0, im.width - 1)
+    uv[:, 1] = np.clip(uv[:, 1], 0, im.height - 1)
+    flat = uv[:, 1] * im.width + uv[:, 0]
+    o = np.lexsort((-(Xs @ pcv.view_basis(*vw)[2]), flat))
+    first = np.ones(len(o), bool)
+    first[1:] = flat[o][1:] != flat[o][:-1]
+    L = np.full(im.width * im.height, -2)
+    L[flat[o][first]] = ls[o][first]
+    dr = ImageDraw.Draw(im)
+    for i, (u, w) in _label_spots(L.reshape(im.height, im.width), ids).items():
+        t = str(i)
+        x0, y0, x1, y1 = dr.textbbox((u, w), t, font=font, anchor="mm")
+        dr.rectangle([x0 - 8, y0 - 6, x1 + 8, y1 + 6], fill=tuple(int(x) for x in _CAND_COLOURS[i % len(_CAND_COLOURS)]),
+                     outline=(0, 0, 0), width=3)
+        dr.text((u, w), t, fill=(255, 255, 255), font=font, anchor="mm", stroke_width=2, stroke_fill=(0, 0, 0))
+
+
 def render_candidates(P, N, result, png):
     """The picture for a refusal: the cloud from four views in the frame of the plane carrying the
     most, every candidate plane in its own colour with its id drawn large on the part of it seen in
@@ -668,24 +723,8 @@ def render_candidates(P, N, result, png):
         proj = pcv.render(tmp, Xs, Nn[::step], view=vw, px=900, colours=col[::step])
         im = Image.open(tmp).convert("RGB")
         os.remove(tmp)
-        # which plane each pixel shows: the same projection and nearest-point rule as pcv.render
-        uv = proj(Xs).astype(int)
-        uv[:, 0] = np.clip(uv[:, 0], 0, im.width - 1)
-        uv[:, 1] = np.clip(uv[:, 1], 0, im.height - 1)
-        flat = uv[:, 1] * im.width + uv[:, 0]
-        o = np.lexsort((-(Xs @ pcv.view_basis(*vw)[2]), flat))
-        first = np.ones(len(o), bool)
-        first[1:] = flat[o][1:] != flat[o][:-1]
-        L = np.full(im.width * im.height, -2)
-        L[flat[o][first]] = ls[o][first]
-        dr = ImageDraw.Draw(im)
-        dr.text((8, 6), title, fill=(0, 0, 0), font=small)
-        for i, (u, w) in _label_spots(L.reshape(im.height, im.width), [cd["id"] for cd in cands]).items():
-            t = str(i)
-            x0, y0, x1, y1 = dr.textbbox((u, w), t, font=font, anchor="mm")
-            dr.rectangle([x0 - 8, y0 - 6, x1 + 8, y1 + 6], fill=tuple(int(x) for x in _CAND_COLOURS[i % len(_CAND_COLOURS)]),
-                         outline=(0, 0, 0), width=3)
-            dr.text((u, w), t, fill=(255, 255, 255), font=font, anchor="mm", stroke_width=2, stroke_fill=(0, 0, 0))
+        ImageDraw.Draw(im).text((8, 6), title, fill=(0, 0, 0), font=small)
+        _draw_ids(im, proj, Xs, ls, vw, [cd["id"] for cd in cands], font)
         ims.append(im)
     W = max(ims[0].width + ims[1].width, ims[2].width + ims[3].width)
     rows = [max(ims[0].height, ims[1].height), max(ims[2].height, ims[3].height)]
@@ -710,8 +749,9 @@ def render_candidates(P, N, result, png):
 
 def render_sheet(path, P, N, res):
     """One picture: the cloud before, removed parts coloured (grey below the plane, red the strip,
-    orange pieces not attached), and after, in the frame of the support plane (with none, the frame
-    _pieces_only() picked), four views each."""
+    orange pieces not attached) and, when the cloud was cut along a plane, the id of each candidate
+    piece for the object written on it, and after, in the frame of the support plane (with none,
+    the frame _pieces_only() picked), four views each."""
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
     import pcv
     from PIL import Image, ImageDraw
@@ -730,17 +770,24 @@ def render_sheet(path, P, N, res):
     rows = []
     removed = (f"grey below the plane {s['below']}, red strip 0..{s['layer_mm']:.2f} mm {s['strip']}, "
                if s.get("plane") is not None else "")
-    for mask, label in ((np.ones(len(X), bool), f"before: {s['points']} points, {removed}"
-                                                f"orange not attached {s['pieces']}"),
-                        (cls == KEPT, f"after: {s['kept']} points")):
+    objects = res.get("objects")
+    taken = f", object {s['object']} of {len(objects)} taken (ids written on the pieces)" if objects else ""
+    font = _big_font(40)
+    for before, mask, label in ((True, np.ones(len(X), bool), f"before: {s['points']} points, {removed}"
+                                                              f"orange not attached {s['pieces']}{taken}"),
+                                (False, cls == KEPT, f"after: {s['kept']} points")):
         step = max(1, int(mask.sum()) // 900000)
         ims = []
         for t, vw in views:
             tmp = f"{path}.tmp.png"
-            pcv.render(tmp, X[mask][::step], Nn[mask][::step], view=vw, px=520,
-                       colours=pal[cls[mask]][::step], title=t)
-            ims.append(Image.open(tmp).convert("RGB"))
+            Xs = X[mask][::step]
+            proj = pcv.render(tmp, Xs, Nn[mask][::step], view=vw, px=520,
+                              colours=pal[cls[mask]][::step], title=t)
+            im = Image.open(tmp).convert("RGB")
             os.remove(tmp)
+            if before and objects:
+                _draw_ids(im, proj, Xs, res["object_of"][mask][::step], vw, [o["id"] for o in objects], font)
+            ims.append(im)
         row = Image.new("RGB", (sum(i.width for i in ims), max(i.height for i in ims) + 22), "white")
         ImageDraw.Draw(row).text((8, 4), label, fill=(0, 0, 0))
         x = 0
@@ -762,9 +809,11 @@ if __name__ == "__main__":
         print(__doc__)
         sys.exit(1)
     pl = a[a.index("--plane") + 1] if "--plane" in a else None
+    ob = a[a.index("--object") + 1] if "--object" in a else None
     try:
         s = clean_file(a[0], a[1], render=a[a.index("--render") + 1] if "--render" in a else None,
-                       plane=None if pl is None else pl if pl == "none" else int(pl))
+                       plane=None if pl is None else pl if pl == "none" else int(pl),
+                       obj=None if ob is None else int(ob))
     except ValueError as e:
         sys.exit(str(e))
     if s is None:
@@ -781,4 +830,5 @@ if __name__ == "__main__":
     else:
         print(f"deleted {s['points'] - s['kept']} of {s['points']} points: {s['below']} below the plane, "
               f"{s['strip']} in the 0..{s['layer_mm']:.3f} mm strip, {s['pieces']} not attached; "
-              f"kept {s['kept']} -> {a[1]}")
+              f"kept {s['kept']} -> {a[1]}; object {s['object']} (--object ID takes another, "
+              f"ids on the --render picture)")

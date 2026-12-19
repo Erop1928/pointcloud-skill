@@ -83,6 +83,9 @@ python <skill>/scripts/crealityscan.py export "My scan" OUT # OUT/<project>_s<i>
   under it), or `none` if the session has no table, and run export again with
   `--plane s<i>=<id>` (or `=none`) for every refused session. Accepted sessions are fused
   in that second run.
+  The kept object is the piece nearest the middle of the table. When `_clean.png` kept
+  the wrong piece (a marker anchor instead of the part), export again with
+  `--object s<i>=<id>`, the id drawn on the right piece in the picture's "before" views.
   The detector cuts only by a plane that has almost nothing under it and reaches well
   beyond what stands on it; a base or ledge of the part that looks like a table from above
   leads to a refusal, and the answer is then the table's id, never the part's. A turntable

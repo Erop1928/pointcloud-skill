@@ -1,7 +1,7 @@
 """Creality Scan project folders -> per-session point clouds.
 
     python crealityscan.py list  [ROOT]                 every project, its sessions and result files
-    python crealityscan.py export PROJECT OUTDIR [--fused] [--no-sheet] [--plane s<i>=<id|none>]...
+    python crealityscan.py export PROJECT OUTDIR [--fused] [--no-sheet] [--plane s<i>=<id|none>]... [--object s<i>=<id>]...
                                                          copy each session's cloud to OUTDIR as
                                                          <project>_s<i>.ply: Fused.ply if the app has
                                                          fused the session; else, on macOS or Windows with
@@ -18,7 +18,11 @@
                                                          tell which plane the object stands on, nothing
                                                          is fused, <project>_s<i>_planes.png numbers the
                                                          candidates and the index says how to answer with
-                                                         --plane s<i>=<id> (or none). A 4-view picture per
+                                                         --plane s<i>=<id> (or none). The piece kept as
+                                                         the object is the one nearest the middle of the
+                                                         table; if <project>_s<i>_clean.png kept the wrong
+                                                         one, --object s<i>=<id>, the id drawn on the
+                                                         piece there, takes another. A 4-view picture per
                                                          session and index.txt; --fused also copies
                                                          the app's merged Mesh.ply. With two or more
                                                          sessions, <project>_s<i>_markers.txt: the
@@ -147,7 +151,7 @@ def cmd_list(root):
                   f"{time.strftime('%m-%d %H:%M', time.localtime(os.path.getmtime(p)))}  [{' '.join(props)}]")
 
 
-def cmd_export(proj, outdir, fused=False, sheet=True, planes=None):
+def cmd_export(proj, outdir, fused=False, sheet=True, planes=None, objects=None):
     if not os.path.isfile(os.path.join(proj, "project.obp")):
         proj = os.path.join(ROOT, proj)
     tag = os.path.basename(os.path.normpath(proj)).replace(" ", "_").replace("+", "_")
@@ -157,14 +161,15 @@ def cmd_export(proj, outdir, fused=False, sheet=True, planes=None):
     dsts = {i: os.path.join(outdir, f"{tag}_s{i}.ply") for i in range(len(ids))}
     # sessions the app has not fused are fused here, all in one call, when the app's library can run
     unfused = [i for i, sid in enumerate(ids) if not os.path.isfile(os.path.join(proj, sid, "result", "Fused.ply"))]
-    planes, done, refused, exported = planes or {}, {}, False, []
+    planes, objects, done, refused, exported = planes or {}, objects or {}, {}, False, []
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
     import crealityfuse
     if unfused:
         if crealityfuse.available() is None:
             print(f"fusing {', '.join(f's{i}' for i in unfused)} with Creality Scan's library, 0.5-5 min each ...", flush=True)
         done = crealityfuse.fuse(proj, {ids[i]: dsts[i] for i in unfused},
-                                 {ids[i]: planes[i] for i in unfused if i in planes})
+                                 {ids[i]: planes[i] for i in unfused if i in planes},
+                                 {ids[i]: objects[i] for i in unfused if i in objects})
         if any("refused" in r or "waiting" in r for r in done.values()):
             for i in unfused:
                 r = done[ids[i]]
@@ -188,18 +193,18 @@ def cmd_export(proj, outdir, fused=False, sheet=True, planes=None):
             voxel = f": {v} requested, then changed by the library itself" if r.get("library_changed_voxel") else f" at {v}"
             lines.append(f"s{i} fused here by Creality Scan's library{voxel} (super detail on, library default "
                          f"{r['default_voxel']:.4f} mm, {r['seconds']:.0f} s) -> {dst}  (session {sid})")
-            lines.append(f"s{i}: {_clean_text(c, 'the raw cloud', ' before fusion')}; {_detached_text(_drop_detached(dst))}")
+            lines.append(f"s{i}: {_clean_text(i, c, 'the raw cloud', ' before fusion')}; {_detached_text(_drop_detached(dst))}")
         else:
             # the raw scan cloud, cleaned like the fused ones, and a request for the app's Fusion
             raw = os.path.isfile(os.path.join(rd, "model.ply"))
             if raw:
-                c = _clean_raw(os.path.join(rd, "model.ply"), dst, planes.get(i))
+                c = _clean_raw(os.path.join(rd, "model.ply"), dst, planes.get(i), objects.get(i))
                 if "refused" in c:
                     lines.append(_refused_text(i, c["refused"], c["png"]))
                     refused = True
                     continue
                 lines.append(f"s{i} model.ply -> {dst}  (session {sid})")
-                lines.append(f"s{i}: {_clean_text(c, 'model.ply', '')}")
+                lines.append(f"s{i}: {_clean_text(i, c, 'model.ply', '')}")
             else:
                 lines.append(f"s{i}: no Fused.ply or model.ply  (session {sid})")
             lines.append(f"s{i}: NOT FUSED ({r['error']}). Press Fusion on scan {i + 1} of {len(ids)} of {tag} "
@@ -243,7 +248,7 @@ def _refused_text(i, reason, png):
             f"or --plane s{i}=none")
 
 
-def _clean_raw(src, dst, plane=None):
+def _clean_raw(src, dst, plane=None, obj=None):
     """Copy the raw cloud `src` to `dst` without the turntable and background (clean.py), as the
     cleaning of crealityfuse.fuse reports it: {"removed": ...}, or {"error": ...} with a plain copy, or
     {"refused": reason, "png": the candidate planes' picture} with no copy made."""
@@ -251,7 +256,7 @@ def _clean_raw(src, dst, plane=None):
     try:
         import clean
         png = dst[:-4] + "_clean.png"
-        s = clean.clean_file(src, dst, render=png, plane=plane)
+        s = clean.clean_file(src, dst, render=png, plane=plane, obj=obj)
     except Exception as e:
         shutil.copyfile(src, dst)
         return {"error": f"{type(e).__name__}: {e}"}
@@ -265,8 +270,8 @@ def _clean_raw(src, dst, plane=None):
     return {"removed": s["points"] - s["kept"], "png": png, **s}
 
 
-def _clean_text(c, cloud, when):
-    """The index line of a session's cleaning; `cloud` names what was cleaned, `when` is appended to it."""
+def _clean_text(i, c, cloud, when):
+    """The index line of session `i`'s cleaning; `cloud` names what was cleaned, `when` is appended to it."""
     if "error" in c:
         return f"cleaning FAILED, check the sheet for the turntable and background: {c['error']}"
     if not c["removed"]:
@@ -277,7 +282,9 @@ def _clean_text(c, cloud, when):
                 f"pieces not attached to the object; a turntable or table, if any, is still in, {pic}")
     return (f"cleaned: removed {c['removed']} of {cloud}'s {c['points']} points{when} "
             f"({c['below']} below the support plane, {c['strip']} within {c['layer_mm']:.2f} mm above the plane "
-            f"(the turntable surface and the object's contact), {c['pieces']} not attached to the object), {pic}")
+            f"(the turntable surface and the object's contact), {c['pieces']} not attached to the object), {pic}; "
+            f"the piece kept as the object is {c['object']} of {c['object_count']} (ids on the picture): "
+            f"--object s{i}=<id> takes another")
 
 
 def _drop_detached(dst):
@@ -343,9 +350,12 @@ if __name__ == "__main__":
             sys.exit(f"export needs numpy, scipy and Pillow in this Python ({sys.executable}), missing: "
                      f"{', '.join(missing)}. pip install numpy scipy pillow, or run it with "
                      f"uv run --with numpy --with scipy --with pillow python crealityscan.py ...")
-        pl = {}
+        pl, ob = {}, {}
         for k, x in enumerate(a):
             if x == "--plane":  # s<i>=<id|none>
                 i, _, v = a[k + 1].partition("=")
                 pl[int(i.lstrip("s"))] = v if v == "none" else int(v)
-        cmd_export(a[1], a[2], fused="--fused" in a, sheet="--no-sheet" not in a, planes=pl)
+            elif x == "--object":  # s<i>=<id>
+                i, _, v = a[k + 1].partition("=")
+                ob[int(i.lstrip("s"))] = int(v)
+        cmd_export(a[1], a[2], fused="--fused" in a, sheet="--no-sheet" not in a, planes=pl, objects=ob)
