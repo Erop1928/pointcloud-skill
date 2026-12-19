@@ -14,9 +14,11 @@
                                                          background first (clean.py), <project>_s<i>_clean.png
                                                          shows what went; <project>_s<i>_detached.png,
                                                          the small pieces of the fused cloud not
-                                                         attached to the object; when the detector cannot
-                                                         tell which plane the object stands on, nothing
-                                                         is fused, <project>_s<i>_planes.png numbers the
+                                                         attached to the object; when a --plane or
+                                                         --object id is not one the session has, nothing
+                                                         is fused; when the detector cannot tell which
+                                                         plane the object stands on, nothing is fused,
+                                                         <project>_s<i>_planes.png numbers the
                                                          candidates and the index says how to answer with
                                                          --plane s<i>=<id> (or none). The piece kept as
                                                          the object is the one nearest the middle of the
@@ -31,7 +33,8 @@
                                                          for a refused session) and index.txt say what
                                                          it would cut and keep; nothing is fused or
                                                          copied, a refusal does not stop the other
-                                                         sessions, exit code 2 if a session refused. With two or more
+                                                         sessions, exit code 2 if a session refused
+                                                         or its cleaning failed. With two or more
                                                          sessions, <project>_s<i>_markers.txt: the
                                                          markers each session saw (crealityfuse.markers),
                                                          for markers.py
@@ -179,11 +182,12 @@ def cmd_export(proj, outdir, fused=False, sheet=True, planes=None, objects=None,
         done = crealityfuse.fuse(proj, {ids[i]: dsts[i] for i in unfused},
                                  {ids[i]: planes[i] for i in unfused if i in planes},
                                  {ids[i]: objects[i] for i in unfused if i in objects})
-        if any("refused" in r or "waiting" in r for r in done.values()):
+        if any("refused" in r or "bad_choice" in r or "waiting" in r for r in done.values()):
             for i in unfused:
                 r = done[ids[i]]
                 lines.append(_refused_text(i, r["refused"], r["png"]) if "refused" in r
-                             else f"s{i}: not fused: waiting for the planes of the refused sessions")
+                             else _bad_choice_text(i, r["bad_choice"]) if "bad_choice" in r
+                             else f"s{i}: not fused: waiting for the REFUSED and FAILED sessions")
             return _finish(outdir, tag, lines, True)
     for i, sid in enumerate(ids):
         rd, dst, r = os.path.join(proj, sid, "result"), dsts[i], done.get(sid)
@@ -208,8 +212,9 @@ def cmd_export(proj, outdir, fused=False, sheet=True, planes=None, objects=None,
             raw = os.path.isfile(os.path.join(rd, "model.ply"))
             if raw:
                 c = _clean_raw(os.path.join(rd, "model.ply"), dst, planes.get(i), objects.get(i))
-                if "refused" in c:
-                    lines.append(_refused_text(i, c["refused"], c["png"]))
+                if "refused" in c or "bad_choice" in c:
+                    lines.append(_refused_text(i, c["refused"], c["png"]) if "refused" in c
+                                 else _bad_choice_text(i, c["bad_choice"]))
                     refused = True
                     continue
                 lines.append(f"s{i} model.ply -> {dst}  (session {sid})")
@@ -271,13 +276,20 @@ def _dry_run(proj, outdir, tag, ids, dsts, unfused, planes, objects, lines):
             lines.append(f"s{i}: no Fused.ply or model.ply  (session {sid})")
             continue
         if "refused" in c:
-            lines.append(_refused_text(i, c["refused"], c["png"]))
+            lines.append(_refused_text(i, c["refused"], c["png"], again="run the dry run again"))
+            refused = True
+        elif "bad_choice" in c:
+            lines.append(_bad_choice_text(i, c["bad_choice"]))
+            refused = True
+        elif "error" in c:
+            lines.append(f"s{i}: cleaning FAILED: {c['error']}; export does not stop on this, it takes the "
+                         f"session uncleaned  (session {sid})")
             refused = True
         else:
             lines.append(f"s{i}: {_clean_text(i, c, cloud, when)}  (session {sid})")
-    lines.append("dry run: nothing was fused and no cloud was copied. Look at every picture, then run export "
-                 "without --dry-run, with the same --plane values plus --plane s<i>=<id> / --object s<i>=<id> "
-                 "where a picture shows a wrong choice.")
+    lines.append("dry run: nothing was fused and no cloud was copied. Look at every picture; after any new "
+                 "--plane s<i>=<id> or --object s<i>=<id>, run the dry run again with all of them until every "
+                 "picture is right, then run export without --dry-run with exactly the same --plane and --object.")
     _finish(outdir, tag, lines, refused)
 
 
@@ -288,8 +300,13 @@ def _finish(outdir, tag, lines, refused):
         sys.exit(2)
 
 
-def _refused_text(i, reason, png):
-    return (f"s{i}: cleaning REFUSED, nothing was cut: {reason}. Picture {png}: look at it and export again with "
+def _bad_choice_text(i, reason):
+    return (f"s{i}: cleaning FAILED, nothing was fused: {reason}. Take the id drawn on the session's picture "
+            f"of the dry run and run the dry run again")
+
+
+def _refused_text(i, reason, png, again="export again"):
+    return (f"s{i}: cleaning REFUSED, nothing was cut: {reason}. Picture {png}: look at it and {again} with "
             f"--plane s{i}=<id of the turntable or table surface itself, not a face or base of the part; "
             f"with both in view, the turntable> "
             f"or --plane s{i}=none")
@@ -298,12 +315,15 @@ def _refused_text(i, reason, png):
 def _clean_raw(src, dst, plane=None, obj=None):
     """Copy the raw cloud `src` to `dst` without the turntable and background (clean.py), as the
     cleaning of crealityfuse.fuse reports it: {"removed": ...}, or {"error": ...} with a plain copy, or
-    {"refused": reason, "png": the candidate planes' picture} with no copy made."""
+    {"refused": reason, "png": the candidate planes' picture} or {"bad_choice": reason} (`plane` or
+    `obj` is not an id the cloud has) with no copy made."""
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import clean
+    png = dst[:-4] + "_clean.png"
     try:
-        import clean
-        png = dst[:-4] + "_clean.png"
         s = clean.clean_file(src, dst, render=png, plane=plane, obj=obj)
+    except clean.BadChoice as e:
+        return {"bad_choice": str(e)}
     except Exception as e:
         shutil.copyfile(src, dst)
         return {"error": f"{type(e).__name__}: {e}"}
@@ -389,13 +409,14 @@ if __name__ == "__main__":
     if a[0] == "list":
         cmd_list(a[1] if len(a) > 1 else ROOT)
     else:
-        # the cleaning runs inside the fusion process: without these it would fail there and the
-        # sessions would be fused with the table in, minutes before the sheet fails on the import
-        import importlib.util
-        missing = [m for m in ("numpy", "scipy", "PIL") if importlib.util.find_spec(m) is None]
+        # the cleaning runs in a child process started as crealityfuse starts it: checked the same way,
+        # so a missing module stops export here instead of failing every session's cleaning
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        import crealityfuse
+        missing = crealityfuse.missing_modules()
         if missing:
-            sys.exit(f"export needs numpy, scipy and Pillow in this Python ({sys.executable}), missing: "
-                     f"{', '.join(missing)}. pip install numpy scipy pillow, or run it with "
+            sys.exit(f"export needs numpy, scipy and Pillow in this Python ({sys.executable}, without PYTHONPATH), "
+                     f"missing: {', '.join(missing)}. pip install numpy scipy pillow, or run it with "
                      f"uv run --with numpy --with scipy --with pillow python crealityscan.py ...")
         pl, ob = {}, {}
         for k, x in enumerate(a):

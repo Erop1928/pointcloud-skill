@@ -308,6 +308,10 @@ OBJECT_SHARE = 0.1
 # classes of detect()'s `classes`
 KEPT, BELOW, STRIP, PIECES = 0, 1, 2, 3
 
+
+class BadChoice(ValueError):
+    """A plane or object id given to detect() that is not one of this cloud's candidates."""
+
 # ---------------------------------------------------------------- the method
 
 def candidates(P, N):
@@ -464,15 +468,15 @@ def detect(P, N, plane=None, obj=None):
       with no plane carrying the scene except faces that are clearly the object's own (a session
         cleaned by hand, or no table at all): specks() - a cleaning of small pieces not attached to
         the largest one (`plane` None, nothing below, no strip), or None when there are none.
-    plane=<candidate id>: cut along that candidate, no choice. plane="none": delete nothing
-      (`delete` empty, `plane` "none").
+    plane=<candidate id>: cut along that candidate, no choice (BadChoice for an id that is not a
+      candidate). plane="none": delete nothing (`delete` empty, `plane` "none").
     obj=<id>: take candidate piece `id` as the object instead of the one nearest the middle of the
-      support (ValueError for an id that is not one of `objects`). It applies only where the cloud is
+      support (BadChoice for an id that is not one of `objects`). It applies only where the cloud is
       cut along a plane; a refusal, plane="none" and a cloud with no support plane ignore it."""
     n_all = len(P)
     if isinstance(plane, str):
         if plane != "none":
-            raise ValueError(f"plane must be a candidate id or 'none', not {plane!r}")
+            raise BadChoice(f"plane must be a candidate id or 'none', not {plane!r}")
         return {"delete": np.empty(0, np.int64), "classes": np.full(n_all, KEPT, np.int8), "plane": "none",
                 "summary": {"points": n_all, "kept": n_all, "below": 0, "strip": 0, "pieces": 0,
                             "layer_mm": 0.0, "plane_d_mm": float("nan"), "plane": "none"}}
@@ -487,7 +491,7 @@ def detect(P, N, plane=None, obj=None):
     else:
         ids = [c["id"] for c in cands]
         if plane not in ids:
-            raise ValueError(f"no candidate plane {plane!r}: the candidates are {ids}")
+            raise BadChoice(f"no candidate plane {plane!r}: the candidates are {ids}")
         S = cands[ids.index(plane)]
     sp, eps, cos_a = ctx["sp"], ctx["eps"], ctx["cos_a"]
 
@@ -524,7 +528,7 @@ def detect(P, N, plane=None, obj=None):
     if obj is None:
         obj = int(np.argmin(dist))
     elif not 0 <= obj < len(pool):
-        raise ValueError(f"no object {obj!r}: there are {len(pool)} candidates, 0..{len(pool) - 1}")
+        raise BadChoice(f"no object {obj!r}: there are {len(pool)} candidates, 0..{len(pool) - 1}")
     main = pool[obj]
     rank = np.full(nc, -1); rank[pool] = np.arange(len(pool))
     object_of = np.full(n_all, -1)

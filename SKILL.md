@@ -90,13 +90,15 @@ python <skill>/scripts/crealityscan.py export "My scan" OUT # OUT/<project>_s<i>
   (a marker anchor instead of the part), pass `--object s<i>=<id>`, the id joined to the
   right piece in the "before" views. Repeat the dry run with those choices until every
   picture is right, then run export without `--dry-run` with the same choices; without
-  `--dry-run` a refusal still stops the run before any fusion.
+  `--dry-run` a refusal or an id the session does not have (a FAILED line) still stops the
+  run before any fusion.
   The detector cuts only by a plane that has almost nothing under it and reaches well
   beyond what stands on it; a base or ledge of the part that looks like a table from above
   leads to a refusal, and the answer is then the table's id, never the part's. A turntable
   almost entirely covered by a large part may be left in ("cleaning: nothing to remove" or
   "no support plane found").
-  When `_clean.png` shows a wrong cut or the table left in, clean that session in the app
+  When `_clean.png` shows a wrong cut that `--plane` and `--object` cannot fix (the table
+  left in, the part cut), clean that session in the app
   by hand AND press Fusion there, then export again: export copies app-fused sessions as
   they are, while a session the app has not fused is cleaned again by the detector. When the scan's minimum still held the voxel
   above 0.06 mm after the cleaning, the line says so: relay it to the owner. Where fusion is unavailable or fails, export copies the raw
