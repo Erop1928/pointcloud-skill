@@ -26,7 +26,7 @@ OUT   the kept points with every vertex property byte-for-byte as in IN, in IN's
       mesh are kept if all three corners are kept, re-indexed); `pcl` reads it like the input.
 --render PNG   one picture: the cloud before (removed parts coloured by the step that removed
       them) and after, in the frame of the support plane, four views each, the id of every
-      candidate piece for the object written on it in the "before" views; on a refusal, the
+      candidate piece for the object beside it, with a line to it, in the "before" views; on a refusal, the
       candidate planes with their ids (render_candidates).
 --plane ID|none   cut along candidate ID without choosing, or delete nothing.
 --object ID   take candidate piece ID (step 3) as the object instead of the one the rule picks;
@@ -640,12 +640,15 @@ def _big_font(size):
         return ImageFont.load_default()
 
 
-def _label_spots(L, ids, box=(76, 80), cell=8):
-    """Where to write each id in one view. L is the image of what each pixel shows: a plane id,
-    -1 another point, -2 nothing. A plane owns the cells of the image where most of the drawn
-    pixels are its own; its id goes to the owned cell deepest inside the owned area that does not
-    collide with an id written before. Planes with the fewest owned cells choose first; a plane
-    not seen in this view gets no id here. Returns {id: (u, v)} pixel centres."""
+def _label_spots(L, ids, box, cell=8, outside=False):
+    """Where to write each id in one view. L is the image of what each pixel shows: an id, -1
+    another point, -2 nothing; `box` the size of a written id in pixels. An id owns the cells of
+    the image where most of the drawn pixels are its own; its id goes to the owned cell deepest
+    inside the owned area that does not collide with an id written before. With `outside` (small
+    pieces the id would hide) it goes instead to the cell nearest the owned area where the box
+    covers no pixel of any id and no id written before, when there is one. Ids with the fewest
+    owned cells choose first; an id not seen in this view gets no spot here. Returns
+    {id: ((u, v), end)} pixel centres, `end` the owned cell nearest a spot outside, else None."""
     from scipy import ndimage
     h, w = L.shape[0] // cell, L.shape[1] // cell
     Lc = L[:h * cell, :w * cell].reshape(h, cell, w, cell)
@@ -653,25 +656,36 @@ def _label_spots(L, ids, box=(76, 80), cell=8):
     own = {i: ((Lc == i).sum((1, 3)) * 2 > drawn) & (drawn >= cell) for i in ids}
     bw, bh = box[0] / cell, box[1] / cell
     yy, xx = np.mgrid[:h, :w]
+    if outside:  # the box centred in a free cell lies inside the image and covers no pixel of any id
+        hy, hx = int(np.ceil(bh / 2)), int(np.ceil(bw / 2))
+        free = ~ndimage.binary_dilation(np.isin(Lc, ids).any((1, 3)), np.ones((2 * hy + 1, 2 * hx + 1), bool))
+        free &= (yy >= hy) & (yy < h - hy) & (xx >= hx) & (xx < w - hx)
     out, put = {}, []
     for i in sorted((i for i in ids if own[i].any()), key=lambda i: (own[i].sum(), i)):
-        depth = ndimage.distance_transform_edt(np.pad(own[i], 1))[1:-1, 1:-1]
-        cy, cx = yy[own[i]].mean(), xx[own[i]].mean()
-        depth -= 1e-3 * np.hypot(yy - cy, xx - cx)  # of equally deep cells, the one nearer the middle
         clash = np.zeros((h, w), bool)
         for py, px in put:
             clash |= (np.abs(yy - py) < bh) & (np.abs(xx - px) < bw)
-        score = np.where(own[i], depth - 1000.0 * clash, -np.inf)  # a clash only when nothing else is left
-        y, x = np.unravel_index(np.argmax(score), score.shape)
+        end = None
+        if outside and (free & ~clash).any():
+            dist, (ny, nx) = ndimage.distance_transform_edt(~own[i], return_indices=True)
+            y, x = np.unravel_index(np.argmin(np.where(free & ~clash, dist, np.inf)), dist.shape)
+            end = ((nx[y, x] + 0.5) * cell, (ny[y, x] + 0.5) * cell)
+        else:
+            depth = ndimage.distance_transform_edt(np.pad(own[i], 1))[1:-1, 1:-1]
+            cy, cx = yy[own[i]].mean(), xx[own[i]].mean()
+            depth -= 1e-3 * np.hypot(yy - cy, xx - cx)  # of equally deep cells, the one nearer the middle
+            score = np.where(own[i], depth - 1000.0 * clash, -np.inf)  # a clash only when nothing else is left
+            y, x = np.unravel_index(np.argmax(score), score.shape)
         put.append((y, x))
-        out[i] = ((x + 0.5) * cell, (y + 0.5) * cell)
+        out[i] = (((x + 0.5) * cell, (y + 0.5) * cell), end)
     return out
 
 
-def _draw_ids(im, proj, Xs, ls, vw, ids, font):
+def _draw_ids(im, proj, Xs, ls, vw, ids, font, outside=False):
     """Write each id of `ids` large, on a box of its colour, on the part of `im` (a pcv.render
     picture of the points Xs seen from `vw`, `proj` its projector) that shows the points labelled
-    `ls` == id; a part not seen in this view gets no id."""
+    `ls` == id; with `outside`, beside that part and joined to it by a line of its colour, so the
+    part stays visible. A part not seen in this view gets no id."""
     import pcv
     from PIL import ImageDraw
     # which id each pixel shows: the same projection and nearest-point rule as pcv.render
@@ -685,11 +699,16 @@ def _draw_ids(im, proj, Xs, ls, vw, ids, font):
     L = np.full(im.width * im.height, -2)
     L[flat[o][first]] = ls[o][first]
     dr = ImageDraw.Draw(im)
-    for i, (u, w) in _label_spots(L.reshape(im.height, im.width), ids).items():
+    x0, y0, x1, y1 = dr.textbbox((0, 0), str(max(ids)), font=font, anchor="mm")  # the widest id, framed below
+    box = (x1 - x0 + 16, y1 - y0 + 12)
+    for i, ((u, w), end) in _label_spots(L.reshape(im.height, im.width), ids, box, outside=outside).items():
+        col = tuple(int(x) for x in _CAND_COLOURS[i % len(_CAND_COLOURS)])
+        if end:
+            dr.line([(u, w), end], fill=(0, 0, 0), width=7)
+            dr.line([(u, w), end], fill=col, width=3)
         t = str(i)
         x0, y0, x1, y1 = dr.textbbox((u, w), t, font=font, anchor="mm")
-        dr.rectangle([x0 - 8, y0 - 6, x1 + 8, y1 + 6], fill=tuple(int(x) for x in _CAND_COLOURS[i % len(_CAND_COLOURS)]),
-                     outline=(0, 0, 0), width=3)
+        dr.rectangle([x0 - 8, y0 - 6, x1 + 8, y1 + 6], fill=col, outline=(0, 0, 0), width=3)
         dr.text((u, w), t, fill=(255, 255, 255), font=font, anchor="mm", stroke_width=2, stroke_fill=(0, 0, 0))
 
 
@@ -750,7 +769,7 @@ def render_candidates(P, N, result, png):
 def render_sheet(path, P, N, res):
     """One picture: the cloud before, removed parts coloured (grey below the plane, red the strip,
     orange pieces not attached) and, when the cloud was cut along a plane, the id of each candidate
-    piece for the object written on it, and after, in the frame of the support plane (with none,
+    piece for the object beside it with a line to it, and after, in the frame of the support plane (with none,
     the frame _pieces_only() picked), four views each."""
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
     import pcv
@@ -771,23 +790,29 @@ def render_sheet(path, P, N, res):
     removed = (f"grey below the plane {s['below']}, red strip 0..{s['layer_mm']:.2f} mm {s['strip']}, "
                if s.get("plane") is not None else "")
     objects = res.get("objects")
-    taken = f", object {s['object']} of {len(objects)} taken (ids written on the pieces)" if objects else ""
+    taken = f", object {s['object']} of {len(objects)} taken (each id joined to its piece by a line)" if objects else ""
     font = _big_font(40)
     for before, mask, label in ((True, np.ones(len(X), bool), f"before: {s['points']} points, {removed}"
                                                               f"orange not attached {s['pieces']}{taken}"),
                                 (False, cls == KEPT, f"after: {s['kept']} points")):
         step = max(1, int(mask.sum()) // 900000)
-        ims = []
+        ims, drawn = [], []
+        Xs = X[mask][::step]
         for t, vw in views:
             tmp = f"{path}.tmp.png"
-            Xs = X[mask][::step]
             proj = pcv.render(tmp, Xs, Nn[mask][::step], view=vw, px=520,
                               colours=pal[cls[mask]][::step], title=t)
-            im = Image.open(tmp).convert("RGB")
+            ims.append(Image.open(tmp).convert("RGB"))
             os.remove(tmp)
-            if before and objects:
-                _draw_ids(im, proj, Xs, res["object_of"][mask][::step], vw, [o["id"] for o in objects], font)
-            ims.append(im)
+            drawn.append((proj, vw))
+        if before and objects:  # each view padded to the row's height: a flat side view gets room for the ids below it
+            H = max(i.height for i in ims)
+            for k, (proj, vw) in enumerate(drawn):
+                im = Image.new("RGB", (ims[k].width, H), "white")
+                im.paste(ims[k], (0, 0))
+                _draw_ids(im, proj, Xs, res["object_of"][mask][::step], vw, [o["id"] for o in objects], font,
+                          outside=True)
+                ims[k] = im
         row = Image.new("RGB", (sum(i.width for i in ims), max(i.height for i in ims) + 22), "white")
         ImageDraw.Draw(row).text((8, 4), label, fill=(0, 0, 0))
         x = 0

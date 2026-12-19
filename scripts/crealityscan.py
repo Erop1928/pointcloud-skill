@@ -21,7 +21,7 @@
                                                          --plane s<i>=<id> (or none). The piece kept as
                                                          the object is the one nearest the middle of the
                                                          table; if <project>_s<i>_clean.png kept the wrong
-                                                         one, --object s<i>=<id>, the id drawn on the
+                                                         one, --object s<i>=<id>, the id joined to the
                                                          piece there, takes another. A 4-view picture per
                                                          session and index.txt; --fused also copies
                                                          the app's merged Mesh.ply. --dry-run: only the

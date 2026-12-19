@@ -80,17 +80,17 @@ python <skill>/scripts/crealityscan.py export "My scan" OUT # OUT/<project>_s<i>
   Fusion takes minutes and a wrong cut shows only after it, so run `export --dry-run` first:
   it runs only this cleaning, on the same cloud in the same way, so its ids are the ones the
   real export uses, fuses and copies nothing, and writes for each session export would clean
-  `<project>_s<i>_clean.png` with the id of every candidate piece for the object drawn on
-  it, or `<project>_s<i>_planes.png` where the detector cannot tell which plane the object
-  stands on (its line in index.txt is REFUSED, with the reason; the other sessions are
-  still cleaned and drawn; exit code 2). Open every picture and decide, as the agent: for a
-  refusal take the id of the plane directly under the object (the turntable disc, not the
-  table under it), or `none` if the session has no table, and pass `--plane s<i>=<id>` (or
-  `=none`); when `_clean.png` kept the wrong piece (a marker anchor instead of the part),
-  pass `--object s<i>=<id>`, the id drawn on the right piece in the "before" views. Repeat
-  the dry run with those choices until every picture is right, then run export without
-  `--dry-run` with the same choices; without `--dry-run` a refusal still stops the run
-  before any fusion.
+  `<project>_s<i>_clean.png` with the id of every candidate piece for the object drawn
+  beside it and joined to it by a line, or `<project>_s<i>_planes.png` where the detector
+  cannot tell which plane the object stands on (its line in index.txt is REFUSED, with the
+  reason; the other sessions are still cleaned and drawn; exit code 2). Open every picture
+  and decide, as the agent: for a refusal take the id of the plane directly under the
+  object (the turntable disc, not the table under it), or `none` if the session has no
+  table, and pass `--plane s<i>=<id>` (or `=none`); when `_clean.png` kept the wrong piece
+  (a marker anchor instead of the part), pass `--object s<i>=<id>`, the id joined to the
+  right piece in the "before" views. Repeat the dry run with those choices until every
+  picture is right, then run export without `--dry-run` with the same choices; without
+  `--dry-run` a refusal still stops the run before any fusion.
   The detector cuts only by a plane that has almost nothing under it and reaches well
   beyond what stands on it; a base or ledge of the part that looks like a table from above
   leads to a refusal, and the answer is then the table's id, never the part's. A turntable
