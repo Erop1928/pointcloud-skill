@@ -135,16 +135,27 @@ def write_ply(path, head, V, keep, F):
 
 # ---------------------------------------------------------------- geometry helpers
 
+def voxel_hash(k):
+    """splitmix64 finaliser over integer voxel coordinates: a pseudo-random rank that follows the
+    voxel's place in space, not its place in the arrays."""
+    u = k.astype(np.uint64)
+    x = (u[:, 0] * np.uint64(0x9E3779B97F4A7C15) ^ u[:, 1] * np.uint64(0xC2B2AE3D27D4EB4F)
+         ^ u[:, 2] * np.uint64(0x165667B19E3779F9))
+    x ^= x >> np.uint64(30); x *= np.uint64(0xBF58476D1CE4E5B9)
+    x ^= x >> np.uint64(27); x *= np.uint64(0x94D049BB133111EB)
+    return x ^ (x >> np.uint64(31))
+
+
 def voxel_down(P, N, v):
-    """Voxel averages of points and normals: centres and unit normals."""
+    """Voxel averages of points and normals: centres, unit normals and voxel_hash ranks."""
     k = np.floor((P - P.min(0)) / v).astype(np.int64)
     m = k.max(0) + 1
     lin = (k[:, 0] * m[1] + k[:, 1]) * m[2] + k[:, 2]
-    _, inv, cnt = np.unique(lin, return_inverse=True, return_counts=True)
+    _, first, inv, cnt = np.unique(lin, return_index=True, return_inverse=True, return_counts=True)
     Q = np.zeros((len(cnt), 3)); np.add.at(Q, inv, P); Q /= cnt[:, None]
     M = np.zeros((len(cnt), 3)); np.add.at(M, inv, N)
     M /= np.linalg.norm(M, axis=1, keepdims=True) + 1e-12
-    return Q, M
+    return Q, M, voxel_hash(k[first])
 
 
 def plane_basis(n):
@@ -159,25 +170,41 @@ def fit_plane(X):
     return V[:, 0], C
 
 
-def ransac_planes(Q, M, eps, cos_a, min_in, max_planes, rng):
+def count_inliers(Q, M, Qh, Mh, eps, cos_a):
+    """For each hypothesis (point Qh, normal Mh): how many of Q lie within eps of its plane with a
+    normal within the angle."""
+    d = np.abs(Q @ Mh.T - (Qh * Mh).sum(1))
+    return ((d < eps) & (np.abs(M @ Mh.T) > cos_a)).sum(0)
+
+
+def ransac_planes(Q, M, H, eps, cos_a, min_in, max_planes):
     """Sequential RANSAC with point+normal hypotheses on the downsampled cloud.
     A plane is every point within eps of it with a normal within the angle: coplanar patches
-    (the two halves of a turntable split by the object) stay one plane."""
+    (the two halves of a turntable split by the object) stay one plane.
+    Each plane is the best of 4000 hypotheses: at 400 a sparse plane (the streaks of the table seen
+    under a turntable), or how a face of the object splits into planes, depends on which voxels are
+    drawn; at 4000 different draws agree. The 4000 are scored on every 8th free voxel, the 20 best
+    on all of them. The hypotheses are the free voxels of lowest hash H, not a random draw by index:
+    points that differ by hundredths of a micron move a few of them into a neighbouring voxel,
+    which shifts the index of every later voxel, so a draw by index would become a different
+    sample; a draw by hash changes only the hypotheses whose voxels changed."""
     free = np.ones(len(Q), bool)
+    order = np.argsort(H, kind="stable")
+    probe = (H & np.uint64(7)) == 0    # every 8th voxel, independent of the order by hash
     planes = []
     while len(planes) < max_planes:
         idx = np.flatnonzero(free)
         if len(idx) < min_in:
             break
-        best = (0, None, None)
-        for h in rng.choice(idx, min(400, len(idx)), replace=False):
-            n = M[h]
-            c = (free & (np.abs((Q - Q[h]) @ n) < eps) & (np.abs(M @ n) > cos_a)).sum()
-            if c > best[0]:
-                best = (c, n, Q[h])
-        if best[0] < min_in:
+        hyp = order[free[order]][:4000]
+        s = np.flatnonzero(free & probe)
+        score = np.concatenate([count_inliers(Q[s], M[s], Q[c], M[c], eps, cos_a)
+                                for c in np.array_split(hyp, -(-len(hyp) // 500))])
+        top = hyp[np.argsort(-score, kind="stable")[:20]]
+        full = count_inliers(Q[idx], M[idx], Q[top], M[top], eps, cos_a)
+        if full.max() < min_in:
             break
-        n, c0 = best[1], best[2]
+        n, c0 = M[top[full.argmax()]], Q[top[full.argmax()]]
         for _ in range(2):  # least-squares refit on the inliers
             ok = free & (np.abs((Q - c0) @ n) < eps) & (np.abs(M @ n) > cos_a)
             n, c0 = fit_plane(Q[ok])
@@ -289,19 +316,20 @@ KEPT, BELOW, STRIP, PIECES = 0, 1, 2, 3
 
 def candidates(P, N):
     """The candidate planes of the cloud and what is needed to cut along one of them. Deterministic
-    (fixed seed, planes in the order the RANSAC finds them), so the ids are the same every time the
-    same cloud is read. Each candidate: id, normal (to the air side: scanner normals point out of a
-    surface), offset (normal . x = offset, mm), origin, inliers (coarse voxels), area (footprint,
-    mm2), load (coarse voxels on its air side), carries (the scene stands on it and nothing is
-    behind it within its footprint), and for those that carry: under, beyond, verdict
-    ("support", "unclear", "rejected"; "-" for the rest)."""
+    (fixed seed, hypotheses by voxel hash, planes in the order the RANSAC finds them), so the ids are
+    the same every time the same cloud is read, and a cloud whose points differ by hundredths of a
+    micron (the library's copy of model.ply) keeps all but a few hypotheses. Each candidate: id,
+    normal (to the air side: scanner normals point out of a surface), offset (normal . x = offset,
+    mm), origin, inliers (coarse voxels), area (footprint, mm2), load (coarse voxels on its air
+    side), carries (the scene stands on it and nothing is behind it within its footprint), and for
+    those that carry: under, beyond, verdict ("support", "unclear", "rejected"; "-" for the rest)."""
     rng = np.random.default_rng(0)
     sp = spacing(P, rng)
     diag = float(np.linalg.norm(np.ptp(P, 0)))
     v = max(diag / 400, 4 * sp)        # coarse voxel: ~400 cells across the scene
-    Q, M = voxel_down(P, N, v)
+    Q, M, H = voxel_down(P, N, v)
     eps, cos_a = 1.5 * v, np.cos(np.radians(15))
-    planes = ransac_planes(Q, M, eps, cos_a, max(50, len(Q) // 100), 8, rng)
+    planes = ransac_planes(Q, M, H, eps, cos_a, max(50, len(Q) // 100), 8)
     band = 2 * v                       # beyond the plane's own thickness at the coarse scale
     cands, work = [], []
     for i, pl in enumerate(planes):
