@@ -1,7 +1,7 @@
 """Creality Scan project folders -> per-session point clouds.
 
     python crealityscan.py list  [ROOT]                 every project, its sessions and result files
-    python crealityscan.py export PROJECT OUTDIR [--fused] [--no-sheet] [--plane s<i>=<id|none>]... [--object s<i>=<id>]...
+    python crealityscan.py export PROJECT OUTDIR [--fused] [--no-sheet] [--plane s<i>=<id|none>]... [--object s<i>=<id>]... [--dry-run]
                                                          copy each session's cloud to OUTDIR as
                                                          <project>_s<i>.ply: Fused.ply if the app has
                                                          fused the session; else, on macOS or Windows with
@@ -24,7 +24,14 @@
                                                          one, --object s<i>=<id>, the id drawn on the
                                                          piece there, takes another. A 4-view picture per
                                                          session and index.txt; --fused also copies
-                                                         the app's merged Mesh.ply. With two or more
+                                                         the app's merged Mesh.ply. --dry-run: only the
+                                                         cleaning of the sessions export would clean
+                                                         itself, on the same cloud in the same way, in
+                                                         seconds: <project>_s<i>_clean.png (or _planes.png
+                                                         for a refused session) and index.txt say what
+                                                         it would cut and keep; nothing is fused or
+                                                         copied, a refusal does not stop the other
+                                                         sessions, exit code 2 if a session refused. With two or more
                                                          sessions, <project>_s<i>_markers.txt: the
                                                          markers each session saw (crealityfuse.markers),
                                                          for markers.py
@@ -151,7 +158,7 @@ def cmd_list(root):
                   f"{time.strftime('%m-%d %H:%M', time.localtime(os.path.getmtime(p)))}  [{' '.join(props)}]")
 
 
-def cmd_export(proj, outdir, fused=False, sheet=True, planes=None, objects=None):
+def cmd_export(proj, outdir, fused=False, sheet=True, planes=None, objects=None, dry_run=False):
     if not os.path.isfile(os.path.join(proj, "project.obp")):
         proj = os.path.join(ROOT, proj)
     tag = os.path.basename(os.path.normpath(proj)).replace(" ", "_").replace("+", "_")
@@ -164,6 +171,8 @@ def cmd_export(proj, outdir, fused=False, sheet=True, planes=None, objects=None)
     planes, objects, done, refused, exported = planes or {}, objects or {}, {}, False, []
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
     import crealityfuse
+    if dry_run:
+        return _dry_run(proj, outdir, tag, ids, dsts, unfused, planes, objects, lines)
     if unfused:
         if crealityfuse.available() is None:
             print(f"fusing {', '.join(f's{i}' for i in unfused)} with Creality Scan's library, 0.5-5 min each ...", flush=True)
@@ -231,6 +240,44 @@ def cmd_export(proj, outdir, fused=False, sheet=True, planes=None, objects=None)
         lines.append(f"merged Mesh.ply -> {dst}")
     if os.path.isfile(os.path.join(proj, "thumbnail.png")):
         shutil.copyfile(os.path.join(proj, "thumbnail.png"), os.path.join(outdir, f"{tag}_thumbnail.png"))
+    _finish(outdir, tag, lines, refused)
+
+
+def _dry_run(proj, outdir, tag, ids, dsts, unfused, planes, objects, lines):
+    """export --dry-run: the cleaning of the sessions export would clean itself, nothing fused or
+    copied. Through the library on the clone when it can run (the cloud export cleans before
+    fusion), else on model.ply like the fallback of export. A refused session does not stop the
+    others."""
+    import crealityfuse
+    got = {}
+    if unfused and crealityfuse.available() is None:
+        print(f"cleaning {', '.join(f's{i}' for i in unfused)} with Creality Scan's library, nothing is fused ...", flush=True)
+        got = crealityfuse.preview(proj, {ids[i]: dsts[i] for i in unfused},
+                                   {ids[i]: planes[i] for i in unfused if i in planes},
+                                   {ids[i]: objects[i] for i in unfused if i in objects})
+    refused = False
+    for i, sid in enumerate(ids):
+        if i not in unfused:
+            lines.append(f"s{i}: the app has fused it (Fused.ply): export copies it as is  (session {sid})")
+            continue
+        raw = os.path.join(proj, sid, "result", "model.ply")
+        if sid in got:
+            c, cloud, when = got[sid], "the raw cloud", " before fusion"
+        elif os.path.isfile(raw):
+            c, cloud, when = _clean_raw(raw, dsts[i], planes.get(i), objects.get(i)), "model.ply", ""
+            if os.path.isfile(dsts[i]):
+                os.remove(dsts[i])
+        else:
+            lines.append(f"s{i}: no Fused.ply or model.ply  (session {sid})")
+            continue
+        if "refused" in c:
+            lines.append(_refused_text(i, c["refused"], c["png"]))
+            refused = True
+        else:
+            lines.append(f"s{i}: {_clean_text(i, c, cloud, when)}  (session {sid})")
+    lines.append("dry run: nothing was fused and no cloud was copied. Look at every picture, then run export "
+                 "without --dry-run, with the same --plane values plus --plane s<i>=<id> / --object s<i>=<id> "
+                 "where a picture shows a wrong choice.")
     _finish(outdir, tag, lines, refused)
 
 
@@ -358,4 +405,5 @@ if __name__ == "__main__":
             elif x == "--object":  # s<i>=<id>
                 i, _, v = a[k + 1].partition("=")
                 ob[int(i.lstrip("s"))] = int(v)
-        cmd_export(a[1], a[2], fused="--fused" in a, sheet="--no-sheet" not in a, planes=pl, objects=ob)
+        cmd_export(a[1], a[2], fused="--fused" in a, sheet="--no-sheet" not in a, planes=pl, objects=ob,
+                   dry_run="--dry-run" in a)

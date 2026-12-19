@@ -10,6 +10,10 @@ r"""Fuse Creality Scan sessions with the app's own library, without its window (
                                                 refusal, `objects` the piece taken as the object
                                                 instead of the automatic one (clean.detect's
                                                 plane and obj arguments)
+    crealityfuse.preview(PROJECT, {SID: DST, ...}, planes=None, objects=None)
+                                                only the cleaning that fuse() does first, nothing
+                                                fused; returns {SID: the session's "clean" result
+                                                of fuse(), or {"refused", "png"}}
     crealityfuse.markers(PROJECT, {SID: DST, ...})
                                                 write the markers the scanner saw in each session
                                                 SID to its DST, one per line: x y z nx ny nz r
@@ -355,9 +359,7 @@ def fuse(proj, dests, planes=None, objects=None):
         if err:
             return {sid: {"error": err} for sid in dests}
         sids = list(dests)
-        with open(os.path.join(tmp, "choices.json"), "w", encoding="utf-8") as f:
-            json.dump({"planes": planes or {}, "objects": objects or {}}, f)
-        cleaned, crc = _child("clean", clone, tmp, sids)
+        cleaned, crc = _clean_child(clone, tmp, sids, planes, objects)
         if any("refused" in c for c in cleaned.values() if isinstance(c, dict)):
             return {sid: _refusal(cleaned.get(sid), dst) for sid, dst in dests.items()}
         fused, frc = _child("fuse", clone, tmp, sids)
@@ -373,16 +375,55 @@ def fuse(proj, dests, planes=None, objects=None):
                     r["path"] = dst
                 except OSError as e:
                     r = {"error": f"copying the fused file failed: {e}"}
-                if png and "path" in r:
-                    try:
-                        c["png"] = dst[:-4] + "_clean.png"
-                        shutil.copyfile(png, c["png"])
-                    except OSError as e:
-                        c.pop("png")
-                        c["png_error"] = f"copying the picture failed: {e}"
+                if "path" in r:
+                    _copy_picture(c, png, dst)
             r["clean"] = c
             out[sid] = r
         return out
+
+
+def preview(proj, dests, planes=None, objects=None):
+    """Only the cleaning of the sessions {session id: dst} of project folder `proj`, the one fuse()
+    does first, on the clone, nothing fused: {session id: its cleaning result} as in fuse()'s
+    `clean`, or {"error": ...}, or {"refused": reason, "png": ...} where clean.detect cannot choose
+    the plane; the picture is copied to DST without ".ply" + "_clean.png" (or "_planes.png")."""
+    why = available()
+    if why:
+        return {sid: {"error": why} for sid in dests}
+    with _cloned(proj, dests) as (tmp, clone, err):
+        if err:
+            return {sid: {"error": err} for sid in dests}
+        cleaned, crc = _clean_child(clone, tmp, list(dests), planes, objects)
+        out = {}
+        for sid, dst in dests.items():
+            c = cleaned.get(sid) or {"error": cleaned.get("error") or f"the cleaning process exited with code {crc}"}
+            if "refused" in c:
+                c = _refusal(c, dst)
+            else:
+                _copy_picture(c, c.pop("png", None), dst)
+            out[sid] = c
+        return out
+
+
+def _clean_child(clone, tmp, sids, planes, objects):
+    """Run the "clean" child on the clone with the owner's choices (clean.detect's plane and obj per
+    session); its results and exit code."""
+    with open(os.path.join(tmp, "choices.json"), "w", encoding="utf-8") as f:
+        json.dump({"planes": planes or {}, "objects": objects or {}}, f)
+    return _child("clean", clone, tmp, sids)
+
+
+def _copy_picture(c, png, dst):
+    """Copy the cleaning picture `png` (when there is one) to DST without ".ply" + "_clean.png" and
+    record that in the cleaning result `c` as "png"; "png_error" instead when the copy failed."""
+    if not png:
+        return
+    try:
+        c["png"] = dst[:-4] + "_clean.png"
+        shutil.copyfile(png, c["png"])
+    except OSError as e:
+        c.pop("png")
+        c["png_error"] = f"copying the picture failed: {e}"
 
 
 def _refusal(c, dst):
